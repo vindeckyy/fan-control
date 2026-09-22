@@ -130,8 +130,19 @@ def run_command(argv):
         return emit(data, text)
 
     if args.cmd == "profile":
+        if args.rest and args.rest[0] == "cycle":
+            subset = args.rest[1:]
+            invalid = [p for p in subset if p not in PROFILES]
+            if invalid:
+                raise SystemExit(
+                    f"unknown profile(s) {', '.join(invalid)}; expected a subset of: {', '.join(PROFILES.keys())}"
+                )
+            params = {"profiles": subset} if subset else {}
+            reply = client.call("profile.cycle", params)
+            prof = reply.get("changed", {}).get("profile") or reply.get("config", {}).get("profile")
+            return emit({"ok": True, "profile": prof}, f"profile {prof}")
         if not args.rest or args.rest[0] not in PROFILES:
-            raise SystemExit(f"profile must be one of: {', '.join(PROFILES.keys())}")
+            raise SystemExit(f"profile must be one of: {', '.join(PROFILES.keys())}, or 'cycle'")
         prof = args.rest[0]
         client.call("profile", {"profile": prof})
         return emit({"ok": True, "profile": prof}, f"profile {prof}")

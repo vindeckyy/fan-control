@@ -751,6 +751,16 @@ class CtlTests(unittest.TestCase):
         res = self.ctl.run_command(["set", "1", "50", "--runtime-dir", str(self.runtime_dir), "--json"])
         self.assertEqual(json.loads(res.stdout)["pct"], 50)
 
+    def test_profile_cycle_command(self):
+        res = self.ctl.run_command(["profile", "cycle", "--runtime-dir", str(self.runtime_dir), "--json"])
+        self.assertEqual(json.loads(res.stdout)["profile"], "performance")
+        res = self.ctl.run_command(["profile", "cycle", "--runtime-dir", str(self.runtime_dir), "--json"])
+        self.assertEqual(json.loads(res.stdout)["profile"], "silent")
+        res = self.ctl.run_command(["profile", "cycle", "silent", "performance", "--runtime-dir", str(self.runtime_dir), "--json"])
+        self.assertEqual(json.loads(res.stdout)["profile"], "performance")
+        with self.assertRaises(SystemExit):
+            self.ctl.run_command(["profile", "cycle", "bogus", "--runtime-dir", str(self.runtime_dir)])
+
     def test_cap_and_config_and_curves(self):
         # cap command
         res = self.ctl.run_command(["cap", "75", "--runtime-dir", str(self.runtime_dir), "--json"])
@@ -972,6 +982,31 @@ class ControllerExtendedTests(unittest.TestCase):
         self.assertEqual(self.ctl.state["curve"], list(policy.PROFILES["silent"]))
         self.ctl.handle("profile", {"profile": "custom"})
         self.assertEqual(self.ctl.state["profile"], "custom")
+
+    def test_profile_cycle_rotates_builtin_profiles(self):
+        self.ctl.handle("profile", {"profile": "silent"})
+        reply = self.ctl.handle("profile.cycle", {})
+        self.assertEqual(reply["changed"]["profile"], "balanced")
+        reply = self.ctl.handle("profile.cycle", {})
+        self.assertEqual(reply["changed"]["profile"], "performance")
+        reply = self.ctl.handle("profile.cycle", {})
+        self.assertEqual(reply["changed"]["profile"], "silent")
+
+    def test_profile_cycle_restarts_from_custom(self):
+        self.ctl.handle("profile", {"profile": "custom"})
+        reply = self.ctl.handle("profile.cycle", {})
+        self.assertEqual(reply["changed"]["profile"], "silent")
+
+    def test_profile_cycle_subset_and_validation(self):
+        self.ctl.handle("profile", {"profile": "silent"})
+        reply = self.ctl.handle("profile.cycle", {"profiles": ["silent", "performance"]})
+        self.assertEqual(reply["changed"]["profile"], "performance")
+        reply = self.ctl.handle("profile.cycle", {"profiles": ["silent", "performance"]})
+        self.assertEqual(reply["changed"]["profile"], "silent")
+        for bad in (["bogus"], [], "silent", [None]):
+            with self.assertRaises(Exception):
+                self.ctl.handle("profile.cycle", {"profiles": bad})
+        self.assertEqual(self.ctl.state["profile"], "silent")
 
     def test_tick_control_mutation_and_fault_recovery(self):
         self.ctl.state["mode"] = "curve"

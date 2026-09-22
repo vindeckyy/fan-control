@@ -31,6 +31,11 @@ PROFILES = {
 
 MODES = ("manual", "curve", "released")
 
+# Order used by `profile.cycle` (and `fan-ctl profile cycle`) when stepping
+# through built-in profiles, e.g. from a physical chassis mode button.
+# "custom" is excluded: it is a user-authored curve, not a preset step.
+PROFILE_CYCLE = tuple(name for name in PROFILES if name != "custom")
+
 
 def _valid_temp(value):
     if value is None or isinstance(value, bool):

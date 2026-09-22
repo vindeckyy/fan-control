@@ -28,6 +28,7 @@ from fan_policy import (
     APP_VERSION,
     FAN_IDS,
     PROFILES,
+    PROFILE_CYCLE,
     PROTOCOL_VERSION,
     SAFE_MAX_DUTY,
     SCHEMA_VERSION,
@@ -573,6 +574,7 @@ class FanController:
             "history": lambda p: {"history": self._history()},
             "set": self._set,
             "profile": self._profile,
+            "profile.cycle": self._profile_cycle,
             "mode": self._mode,
             "custom": self._custom,
             "config": self._config,
@@ -616,7 +618,7 @@ class FanController:
                 return handler(params)
             except Exception as exc:
                 self.config = before
-                if method in ("mode", "profile", "set", "custom", "curves.load"):
+                if method in ("mode", "profile", "profile.cycle", "set", "custom", "curves.load"):
                     self._apply_mode_to_backend()
                 if isinstance(exc, RpcError):
                     raise
@@ -697,6 +699,31 @@ class FanController:
                     entry["points"] = [list(p) for p in PROFILES["custom"]]
             self.backend.lock()
             return self._commit({"profile": profile, "mode": "auto"})
+
+    def _profile_cycle(self, params):
+        """Advance to the next built-in profile, atomically.
+
+        ``params["profiles"]`` may restrict the rotation to a subset (e.g.
+        ``["silent", "performance"]`` for a two-step hardware button). When the
+        active profile is outside the rotation — ``custom``, or a profile the
+        subset excludes — cycling restarts at the first entry.
+        """
+        order = params.get("profiles")
+        if order is None:
+            order = list(PROFILE_CYCLE)
+        if (
+            not isinstance(order, list) or not order
+            or any(not isinstance(p, str) or p not in PROFILES for p in order)
+        ):
+            raise ValueError(
+                f"profiles must be a non-empty subset of: {', '.join(PROFILES)}"
+            )
+        current = self.config.get("profile")
+        try:
+            nxt = order[(order.index(current) + 1) % len(order)]
+        except ValueError:
+            nxt = order[0]
+        return self._profile({**params, "profile": nxt})
 
     def _mode(self, params):
         mode = params.get("mode")

@@ -276,6 +276,8 @@ CLI:
 ```bash
 fan-ctl status --json
 fan-ctl profile silent
+fan-ctl profile cycle            # silent -> balanced -> performance -> silent
+fan-ctl profile cycle silent performance   # restrict the rotation to a subset
 fan-ctl mode released
 fan-ctl set 1 40
 fan-ctl cap 80
@@ -285,6 +287,13 @@ fan-ctl curves
 fan-ctl curves load quiet
 fan-ctl diagnose
 ```
+
+`profile cycle` is a single atomic RPC, so it is safe to bind to a physical
+button. On Tongfang/Clevo-based chassis (e.g. Gateway Creator Series) the mode
+button next to the power switch emits a key chord through the vendor keyboard
+input device — for example `Super+Alt+F6` on GK5NP5O — which a desktop
+environment keybinding can map to `fan-ctl profile cycle`, optionally piping
+the printed profile name into `notify-send` for an on-screen confirmation.
 
 Run the daemon directly:
 
