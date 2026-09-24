@@ -15,11 +15,14 @@ except NameError:
 # Common hidden imports across our modules
 hidden_imports = [
     'fan_backend',
+    'fan_ec_maps',
     'fan_policy',
     'fan_runtime',
     'fan_controller',
     'fan_rpc',
     'fan_diagnostics',
+    'fan_alerts',
+    'fan_hostops',
     'fan_rules',
     'fan_engine',
     'fan_history',
@@ -30,8 +33,9 @@ hidden_imports = [
     'msvcrt',
 ]
 
-# Optional Windows GUI / Tray / WMI dependencies
-for mod in ['webview', 'pystray', 'PIL', 'clr', 'pythonnet']:
+# Optional GUI and tray dependencies: the daemon runs without them, so a missing
+# one only means the bundle has no embedded browser/tray support.
+for mod in ['webview', 'pystray', 'PIL']:
     try:
         __import__(mod)
         for sub in collect_submodules(mod):
@@ -39,6 +43,23 @@ for mod in ['webview', 'pystray', 'PIL', 'clr', 'pythonnet']:
                 hidden_imports.append(sub)
     except ImportError:
         pass
+
+# Hardware control and the IANA zone database are NOT optional. This loop used to
+# swallow the ImportError, so a venv without tzdata built a bundle with no zone
+# data that still exited 0 and passed its smoke test. Fail the build instead:
+# release.yml, ci.yml and build-exe.bat all install requirements-windows.txt
+# before PyInstaller runs.
+for mod in ['clr', 'pythonnet', 'tzdata']:
+    try:
+        __import__(mod)
+    except ImportError as exc:
+        raise SystemExit(
+            f"{mod} is required to build this bundle and is not importable ({exc}); "
+            f"install it first: pip install -r requirements-windows.txt"
+        )
+    for sub in collect_submodules(mod):
+        if 'android' not in sub and 'ios' not in sub:
+            hidden_imports.append(sub)
 
 # Static UI data files
 datas = []
@@ -49,6 +70,11 @@ if os.path.isdir(ui_dist):
     datas.append((ui_dist, 'ui/dist'))
 if os.path.isfile(ico_path):
     datas.append((ico_path, 'packaging/icons'))
+# MIT's notice has to accompany copies: the COLLECT folder is one copy, so the
+# text belongs in it beside the exes rather than only on the release page.
+license_path = os.path.join(ROOT_DIR, 'LICENSE')
+if os.path.isfile(license_path):
+    datas.append((license_path, '.'))
 
 icon_file = ico_path if os.path.isfile(ico_path) else None
 
@@ -160,7 +186,12 @@ exe_daemon = EXE(
     icon=icon_file,
 )
 
-# Collect all into a clean distribution folder
+# Collect all into a clean distribution folder.
+# build-exe.bat also copies install-service-windows.ps1, fan-control.ico and
+# LICENSE into the folder afterwards (PyInstaller files datas under _internal, so
+# the licence a user actually opens has to be surfaced at the top level); a build
+# that runs this spec alone (CI does) ships without them, so a release bundle
+# must add those three files back.
 coll = COLLECT(
     exe_gui,
     a_gui.binaries,

@@ -37,6 +37,9 @@ def main():
             diagnostics = json.loads((root / "diagnostics.json").read_text())
             assert "config_path" not in diagnostics["daemon"]
             assert "path" not in diagnostics["history"]
+            # Raw sensor records carry runtime_path, which names this machine's
+            # sysfs entries, so the shareable export omits them entirely.
+            assert "sensors" not in diagnostics
             curve = root / "curve.json"
             data = json.loads(curve.read_text())
             data["name"] = "Smoke imported curve"

@@ -88,6 +88,9 @@ install -m 644 "${ROOT}"/fan_*.py "${APPDIR}/usr/share/fan-control/"
 install -m 755 "${ROOT}/fan-gui.py" "${ROOT}/fan-daemon.py" "${ROOT}/fan-ctl.py" "${APPDIR}/usr/share/fan-control/"
 mkdir -p "${APPDIR}/usr/share/fan-control/ui"
 cp -a "${ROOT}/ui/dist" "${APPDIR}/usr/share/fan-control/ui/dist"
+# MIT's notice has to accompany copies, and an AppImage is a copy: the text
+# travels inside the image rather than only on the release page.
+install -Dm644 "${ROOT}/LICENSE" "${APPDIR}/usr/share/licenses/fan-control/LICENSE"
 
 # ---------- Bundle CPython, stdlib, and PyGObject ----------
 PYVER="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"

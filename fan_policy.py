@@ -15,6 +15,14 @@ import sys
 from fan_backend import MAX_DUTY_PERCENT, migrate_config
 
 SAFE_MAX_DUTY = MAX_DUTY_PERCENT
+# The temperature at which cooling stops obeying the user's noise cap. A fresh
+# config, a clamped one and a caller that omits the argument are all describing
+# the same safety threshold, so they share this constant rather than repeating
+# the number; the 95s in PROFILES above are curve points, not this value.
+DEFAULT_CRITICAL_TEMP = 95
+# Manual-mode floor: a manual target of 0% is the classic "silent hot chassis"
+# mistake; keep air moving until the user explicitly releases control.
+MANUAL_MIN_DUTY = 15
 FAULT_MISS_THRESHOLD = 3
 CPU_CHIPS = ("k10temp", "coretemp", "zenpower", "acpi", "thermalzone", "ectz", "cpu")
 CPU_NAME_HINTS = ("cpu", "k10temp", "coretemp", "zenpower", "acpi", "thermalzone", "ectz")
@@ -77,7 +85,7 @@ def interpolate(temp, curve):
     return curve[-1][1]
 
 
-def target_duty(temp, curve, max_duty=SAFE_MAX_DUTY, critical_temp=95):
+def target_duty(temp, curve, max_duty=SAFE_MAX_DUTY, critical_temp=DEFAULT_CRITICAL_TEMP):
     """Critical cooling deliberately bypasses the user noise cap."""
     if temp >= critical_temp:
         return SAFE_MAX_DUTY
@@ -325,6 +333,7 @@ def decide(
     elif mode == "manual":
         for fan in fans:
             pct = int(targets.get(fan, targets.get(str(fan), 0)) or 0)
+            pct = max(MANUAL_MIN_DUTY, pct)
             duties[fan] = round(max(0, min(100, pct)) * max_duty / 100)
     else:
         return ControlDecision(action="idle")
@@ -357,11 +366,11 @@ def _optional_pin(value):
 
 def default_config():
     return {
-        "mode": "manual",
+        "mode": "released",
         "profile": "balanced",
         "max_duty": SAFE_MAX_DUTY,
         "hysteresis": 5,
-        "critical_temp": 95,
+        "critical_temp": DEFAULT_CRITICAL_TEMP,
         "linked": True,
         "curve": list(PROFILES["custom"]),
         "curve_cpu": None,
@@ -381,7 +390,7 @@ def apply_defaults(data):
         return base
     data = migrate_config(data)
     mode = data.get("mode", base["mode"])
-    base["mode"] = mode if mode in MODES else "manual"
+    base["mode"] = mode if mode in MODES else "released"
     profile = data.get("profile", base["profile"])
     base["profile"] = profile if profile in PROFILES else "balanced"
     try:
@@ -511,7 +520,11 @@ PROTOCOL_VERSION = 2
 CONFIG_REVISION_START = 1
 
 V2_MODES = ("auto", "manual", "released")
-LEGACY_MODE_MAP = {"curve": "auto", "manual": "manual", "released": "released"}
+LEGACY_MODE_MAP = {"manual": "manual", "curve": "auto", "released": "released"}
+# The names every legacy surface accepts, in message order, derived from the map
+# so a message can never advertise a mode the daemon rejects. The v2 storage name
+# "auto" is deliberately absent: clients say "curve".
+LEGACY_MODES = tuple(LEGACY_MODE_MAP)
 FAN_IDS = ("fan1", "fan2", "fan3")
 CURVE_TEMP_SOURCES = ("cpu", "gpu", "max")
 RETENTION_MIN_DAYS = 1
@@ -575,10 +588,10 @@ def default_config_v2():
     return {
         "version": SCHEMA_VERSION,
         "revision": CONFIG_REVISION_START,
-        "mode": "manual",
+        "mode": "released",
         "profile": "balanced",
         "safety": {
-            "critical_temp": 95,
+            "critical_temp": DEFAULT_CRITICAL_TEMP,
             "global_max_duty": 100,
             "hysteresis": 5,
             "firmware_fallback": True,
@@ -599,9 +612,28 @@ def _curve_document(points, name, temp_source):
 
 
 def detect_config_version(data):
+    """Schema version of a config document, or 0 when it cannot be read.
+
+    Only a real integer counts. A v2 document whose version was serialised as
+    ``2.0`` or ``"2"`` must not be mistaken for a legacy file: the v1 upgrade
+    path rebuilds the document from defaults, which silently drops rules,
+    schedules, curves and per-fan control, and the daemon then persists that
+    mutilated document. Anything unreadable returns 0, so ``migrate_document``
+    refuses the file and the controller preserves it and runs on safe defaults.
+    """
     if not isinstance(data, dict):
         return 0
-    return data.get("version") if isinstance(data.get("version"), int) else 1
+    version = data.get("version")
+    if version is None:
+        return 1
+    if isinstance(version, bool):
+        return 0
+    if isinstance(version, float):
+        return int(version) if version.is_integer() else 0
+    if isinstance(version, str):
+        text = version.strip()
+        return int(text) if text.isdigit() else 0
+    return version if isinstance(version, int) else 0
 
 
 def upgrade_config_v1_to_v2(data):
@@ -615,12 +647,12 @@ def upgrade_config_v1_to_v2(data):
     doc = default_config_v2()
     doc["revision"] = _clamp(data.get("revision"), 1, 2**31 - 1, CONFIG_REVISION_START)
 
-    doc["mode"] = LEGACY_MODE_MAP.get(data.get("mode"), "manual")
+    doc["mode"] = LEGACY_MODE_MAP.get(data.get("mode"), "released")
     profile = data.get("profile")
     doc["profile"] = profile if profile in PROFILES else "balanced"
 
     safety = doc["safety"]
-    safety["critical_temp"] = _clamp(data.get("critical_temp"), 70, 110, 95)
+    safety["critical_temp"] = _clamp(data.get("critical_temp"), 70, 110, DEFAULT_CRITICAL_TEMP)
     safety["global_max_duty"] = _clamp(data.get("max_duty"), 20, SAFE_MAX_DUTY, SAFE_MAX_DUTY)
     safety["hysteresis"] = _clamp(data.get("hysteresis"), 0, 30, 5)
 
@@ -772,10 +804,6 @@ def _normalize_rule(entry, warnings, seen_ids):
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
-def _valid_hhmm(value):
-    return _canonical_hhmm(value) is not None
-
-
 def _canonical_hhmm(value):
     """Validate a clock time and return it as zero-padded ``HH:MM`` or None."""
     if not isinstance(value, str) or ":" not in value:
@@ -784,7 +812,7 @@ def _canonical_hhmm(value):
     if len(parts) != 2 or not all(p.strip().isdigit() for p in parts):
         return None
     hours, minutes = int(parts[0].strip()), int(parts[1].strip())
-    if not 0 <= hours <= 23 and 0 <= minutes <= 59:
+    if not (0 <= hours <= 23 and 0 <= minutes <= 59):
         return None
     return f"{hours:02d}:{minutes:02d}"
 
@@ -804,11 +832,11 @@ def normalize_config(data):
     doc["revision"] = _clamp(data.get("revision"), 1, 2**31 - 1, CONFIG_REVISION_START)
     warnings = []
 
-    doc["mode"] = data.get("mode") if data.get("mode") in V2_MODES else "manual"
+    doc["mode"] = data.get("mode") if data.get("mode") in V2_MODES else "released"
     doc["profile"] = data.get("profile") if data.get("profile") in PROFILES else "balanced"
 
     safety = data.get("safety") if isinstance(data.get("safety"), dict) else {}
-    doc["safety"]["critical_temp"] = _clamp(safety.get("critical_temp"), 70, 110, 95)
+    doc["safety"]["critical_temp"] = _clamp(safety.get("critical_temp"), 70, 110, DEFAULT_CRITICAL_TEMP)
     doc["safety"]["global_max_duty"] = _clamp(safety.get("global_max_duty"), 20, SAFE_MAX_DUTY, SAFE_MAX_DUTY)
     doc["safety"]["hysteresis"] = _clamp(safety.get("hysteresis"), 0, 30, 5)
     doc["safety"]["firmware_fallback"] = bool(safety.get("firmware_fallback", True))
@@ -900,6 +928,10 @@ def normalize_config(data):
         end = _canonical_hhmm(item.get("end"))
         if start is None or end is None:
             raise ConfigError(f"schedule item {item_id!r}: start/end must be HH:MM")
+        if start == end:
+            # The window test is start <= minute < end, so an equal pair is an
+            # empty window: the item would be accepted and never apply.
+            raise ConfigError(f"schedule item {item_id!r}: start and end must differ")
         profile = item.get("profile")
         mode = item.get("mode")
         if profile is not None and profile not in PROFILES:
@@ -1327,4 +1359,32 @@ def scan_sensor_records(demo=False, include_nvidia=True, hwmon_dir="/sys/class/h
                         ))
             except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
                 pass
+    return records
+
+
+def ec_sensor_records(values):
+    """Sensor records for the EC's own temperature registers.
+
+    The backends read these every tick, but they never became records, so the
+    EC temperatures could not be listed, pinned or charted even though pinning
+    them is how a user says "this is the CPU sensor on my machine". A zero or
+    missing reading means the EC did not answer: report it unavailable rather
+    than as a 0 °C sensor, and never alias it as CPU/GPU so the automatic picker
+    keeps choosing hwmon sensors unless the user pins one of these.
+    """
+    records = []
+    for index, value in enumerate(values, start=1):
+        try:
+            number = float(value or 0)
+        except (TypeError, ValueError, OverflowError):
+            number = 0.0
+        record = _record_from_value(
+            "ec", f"EC temp {index}", number,
+            sensor_id=f"ec:temp{index}",
+            channel=f"temp{index}",
+            source="ec",
+            runtime_path=None,
+        )
+        record["available"] = _valid_temp(number)
+        records.append(record)
     return records

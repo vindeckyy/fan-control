@@ -43,7 +43,7 @@ def isolated_read(method):
         snapshot._conn = None
         try:
             if available:
-                snapshot._conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+                snapshot._conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
                 snapshot._conn.row_factory = sqlite3.Row
             return method(snapshot, *args, **kwargs)
         except sqlite3.Error as exc:
@@ -55,9 +55,9 @@ def isolated_read(method):
                 snapshot._conn = None
             snapshot.degraded = True
             snapshot.error = f"history query failed: {exc}"
-            with self._lock:
-                self.degraded = True
-                self.error = snapshot.error
+            # Reported on this snapshot only: the writer connection is healthy,
+            # and a write-back used to leave every later status/snapshot
+            # response claiming the history was degraded.
             return method(snapshot, *args, **kwargs)
         finally:
             if snapshot._conn is not None:
@@ -68,7 +68,21 @@ def isolated_read(method):
     return read
 MEMORY_RING = 2000
 RETRY_INTERVAL = 60.0
+QUARANTINE_AFTER = 3  # failed reads before a database is treated as corrupt
 PRUNE_INTERVAL = 6 * 3600.0
+
+
+def _locked_error(exc):
+    """True for SQLITE_BUSY/LOCKED, i.e. another process holds the write lock.
+
+    The daemon and the GUI each hold their own writer connection to the same
+    history.db, so a busy timeout is an expected, transient condition - unlike
+    the corruption/IO errors that justify degrading the store.
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return "locked" in str(exc).lower()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
@@ -113,9 +127,11 @@ class HistoryStore:
         self._last_flush = time.monotonic()
         self._last_retry = 0.0
         self._last_prune = 0.0
+        self._recover_failures = 0
         self.memory = collections.deque(maxlen=MEMORY_RING)
         self.degraded = False
         self.error = None
+        self.quarantined = None
         self.writes = 0
         if self.persist:
             self._connect()
@@ -124,7 +140,7 @@ class HistoryStore:
         conn = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.path), timeout=0.05, check_same_thread=False)
+            conn = sqlite3.connect(str(self.path), timeout=5.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -134,6 +150,7 @@ class HistoryStore:
             self._conn = conn
             self.degraded = False
             self.error = None
+            self._recover_failures = 0
         except (sqlite3.Error, OSError) as exc:
             if conn is not None:
                 conn.close()
@@ -222,6 +239,20 @@ class HistoryStore:
                 self.degraded = False
                 self.error = None
         except sqlite3.Error as exc:
+            if _locked_error(exc):
+                # Another process (the GUI writes the same database) held the
+                # write lock past the busy timeout: the samples stay buffered
+                # and the next flush retries. Degrading here cost up to ~90 s
+                # of memory-only history plus a persistent warning in the UI
+                # for what is usually a sub-second lock.
+                try:
+                    # A COMMIT that failed with SQLITE_BUSY leaves the
+                    # transaction open, so the next flush would re-insert the
+                    # same samples into it and commit both copies.
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                return
             self._degrade(f"history write failed: {exc}")
 
     def _maybe_recover(self):
@@ -232,16 +263,29 @@ class HistoryStore:
         if self.path is None:
             return
         probe = None
+        read_ok = True
+        probe_error = None
         try:
-            probe = sqlite3.connect(str(self.path), timeout=0.05)
+            probe = sqlite3.connect(str(self.path), timeout=5.0)
             probe.execute("SELECT 1 FROM sqlite_master LIMIT 1")
             probe.execute("PRAGMA journal_mode=WAL")
         except (sqlite3.Error, OSError) as exc:
             self.error = f"history unavailable: {exc}"
-            return
+            read_ok = False
+            probe_error = exc
         finally:
             if probe is not None:
                 probe.close()
+        if not read_ok:
+            if _locked_error(probe_error):
+                # A held write lock says nothing about the database's health;
+                # quarantining a healthy file because another process was
+                # writing would lose the history.
+                return
+            # Windows refuses to rename a file with an open handle, so the probe
+            # is closed above before a corrupt database is quarantined.
+            self._quarantine_if_unreadable()
+            return
         if not os.access(str(self.path.parent), os.W_OK | os.X_OK):
             self.error = f"history unavailable: {self.path.parent} is not writable"
             return
@@ -249,15 +293,45 @@ class HistoryStore:
 
     @synchronized
     def mark_degraded(self, message):
-        """External corruption report: quarantine the file and rebuild later."""
+        """Quarantine the database file and rebuild it on the next flush."""
         self._degrade(message)
-        if self.path is not None and self.path.exists():
+        self._quarantine_files()
+
+    def _quarantine_files(self):
+        """Move the database and its WAL sidecars aside so a fresh one can be built."""
+        if self.path is None:
+            return
+        stamp = int(time.time())
+        for suffix in ("", "-wal", "-shm"):
+            candidate = pathlib.Path(f"{self.path}{suffix}")
+            if not candidate.exists():
+                continue
+            target = candidate.with_name(f"{self.path.stem}.corrupt-{stamp}{candidate.suffix}")
             try:
-                self.path.rename(self.path.with_name(
-                    f"{self.path.stem}.corrupt-{int(time.time())}{self.path.suffix}"
-                ))
+                candidate.rename(target)
             except OSError:
-                pass
+                continue
+            if not suffix:
+                self.quarantined = target.name
+
+    def _quarantine_if_unreadable(self):
+        """A file that keeps failing to open is corrupt, not busy.
+
+        Transient failures (a backup tool, another process checkpointing) are
+        tolerated for QUARANTINE_AFTER probes before the file is moved aside and
+        a fresh database is created, so disk history resumes by itself.
+        """
+        if not self.path.exists():
+            return
+        if not os.access(str(self.path.parent), os.W_OK | os.X_OK):
+            return
+        self._recover_failures += 1
+        if self._recover_failures < QUARANTINE_AFTER:
+            return
+        self.mark_degraded(
+            f"history database quarantined after {QUARANTINE_AFTER} failed reads: {self.error}"
+        )
+        self._connect()
 
     @synchronized
     def prune(self, now=None):
@@ -489,44 +563,110 @@ class HistoryStore:
             "path": str(self.path) if self.path else None,
             "degraded": self.degraded,
             "error": self.error,
+            "quarantined": self.quarantined,
             "memory_samples": len(self.memory),
             "buffered": len(self._buffer),
             "writes": self.writes,
             "retention_days": self.retention_days,
         }
 
-    @isolated_read
     def export_csv(self, since=None, until=None):
-        rows = self.query(since=since, until=until)
-        headers = ["time", "mode", "effective_profile", "hottest_temp", "critical",
-                   "fan_id", "duty", "requested", "rpm", "sensor_id", "sensor_value"]
-        lines = [",".join(headers)]
-        by_ts_fan = {}
-        for row in rows["fans"]:
-            by_ts_fan.setdefault((row["ts"], row["fan_id"]), row)
-        by_ts_sensor = {}
-        for row in rows["sensors"]:
-            by_ts_sensor.setdefault((row["ts"], row["sensor_id"]), row)
-        fan_ids = sorted({row["fan_id"] for row in rows["fans"]})
-        sensor_ids = sorted({row["sensor_id"] for row in rows["sensors"]})
-        for point in rows["samples"]:
-            ts = point["ts"]
-            for fan_id in fan_ids:
-                row = by_ts_fan.get((ts, fan_id)) or {}
-                lines.append(",".join(_csv_cells(
-                    _iso(ts), point.get("mode"), point.get("effective_profile"),
-                    point.get("hottest_temp"), int(bool(point.get("critical"))),
-                    fan_id, row.get("duty"), row.get("requested"), row.get("rpm"),
-                    "", "",
-                )))
-            for sensor_id in sensor_ids:
-                row = by_ts_sensor.get((ts, sensor_id)) or {}
-                lines.append(",".join(_csv_cells(
-                    _iso(ts), point.get("mode"), point.get("effective_profile"),
-                    point.get("hottest_temp"), int(bool(point.get("critical"))),
-                    "", "", "", "", sensor_id, row.get("value"),
-                )))
-        return "\n".join(lines) + "\n"
+        """Whole-range CSV for callers that know it fits in one reply."""
+        return self.export_page(since=since, until=until)[0]
+
+    @isolated_read
+    def count_rows(self, since=None, until=None):
+        """Fan and sensor rows in range, for callers sizing a reply up front.
+
+        ``_csv_document`` emits one row per tick *per fan and per sensor id
+        present in the window*, so the document's size follows these counts and
+        not the tick count: ticks that recorded no fan or sensor values export
+        only a header.
+        """
+        if self._conn is None:
+            fans = sensors = 0
+            for sample in self.memory:
+                if since is not None and sample["ts"] < since:
+                    continue
+                if until is not None and sample["ts"] > until:
+                    continue
+                fans += len(sample["fans"])
+                sensors += len(sample["sensors"])
+            return {"fans": fans, "sensors": sensors}
+        args, where = [], []
+        if since is not None:
+            where.append("s.ts >= ?")
+            args.append(since)
+        if until is not None:
+            where.append("s.ts <= ?")
+            args.append(until)
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        fans = self._conn.execute(
+            f"SELECT COUNT(*) FROM fan_samples f JOIN samples s ON s.id = f.sample_id {clause}",
+            args,
+        ).fetchone()[0]
+        sensors = self._conn.execute(
+            f"SELECT COUNT(*) FROM sensor_samples n JOIN samples s ON s.id = n.sample_id {clause}",
+            args,
+        ).fetchone()[0]
+        return {"fans": int(fans), "sensors": int(sensors)}
+
+    @isolated_read
+    def export_page(self, since=None, until=None, offset=0, limit=None):
+        """One page of the CSV export: ``(csv, samples, degraded)``.
+
+        A long history neither fits one RPC reply (``fan_rpc.MAX_MESSAGE``)
+        nor should be materialised whole, so the page's timestamp window is
+        chosen in SQL before any rows are read. Samples sharing a timestamp are
+        indistinguishable in that window, so a page boundary inside such a
+        group can repeat one; the daemon's own cadence is seconds apart.
+
+        ``degraded`` is the snapshot's flag, so it is True when the page fell
+        back to the in-memory ring after a failed read. A caller stitching
+        pages must treat that as a truncated export, not a complete one.
+        """
+        if self._conn is None:
+            rows = self.query(since=since, until=until)
+            points = rows["samples"][offset:None if limit is None else offset + limit]
+            return (
+                _csv_document(points, rows["fans"], rows["sensors"]),
+                len(points),
+                self.degraded,
+            )
+        window = self._page_window(since, until, offset, limit)
+        if not window:
+            return _csv_document([], [], []), 0, self.degraded
+        rows = self.query(since=window[0], until=window[1])
+        points = rows["samples"]
+        if limit is not None:
+            points = points[:limit]
+        return _csv_document(points, rows["fans"], rows["sensors"]), len(points), self.degraded
+
+    def _page_window(self, since, until, offset, limit):
+        """Timestamp window covering the samples ``offset``..``offset+limit``.
+
+        SQL errors are left to ``isolated_read``, which degrades and reruns the
+        caller against the in-memory ring.
+        """
+        args, where = [], []
+        if since is not None:
+            where.append("ts >= ?")
+            args.append(since)
+        if until is not None:
+            where.append("ts <= ?")
+            args.append(until)
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        sql = f"SELECT ts FROM samples {clause} ORDER BY ts"
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(int(limit))
+        if offset:
+            if limit is None:
+                sql += " LIMIT -1"
+            sql += " OFFSET ?"
+            args.append(int(offset))
+        stamps = [row[0] for row in self._conn.execute(sql, args)]
+        return (stamps[0], stamps[-1]) if stamps else ()
 
     @synchronized
     def close(self):
@@ -550,6 +690,39 @@ def _avg_non_null(values):
 def _max_non_null(values):
     present = [v for v in values if v is not None]
     return max(present) if present else None
+
+
+def _csv_document(points, fan_rows, sensor_rows):
+    """Render query rows as the stable export document, header included."""
+    headers = ["time", "mode", "effective_profile", "hottest_temp", "critical",
+               "fan_id", "duty", "requested", "rpm", "sensor_id", "sensor_value"]
+    lines = [",".join(headers)]
+    by_ts_fan = {}
+    for row in fan_rows:
+        by_ts_fan.setdefault((row["ts"], row["fan_id"]), row)
+    by_ts_sensor = {}
+    for row in sensor_rows:
+        by_ts_sensor.setdefault((row["ts"], row["sensor_id"]), row)
+    fan_ids = sorted({row["fan_id"] for row in fan_rows})
+    sensor_ids = sorted({row["sensor_id"] for row in sensor_rows})
+    for point in points:
+        ts = point["ts"]
+        for fan_id in fan_ids:
+            row = by_ts_fan.get((ts, fan_id)) or {}
+            lines.append(",".join(_csv_cells(
+                _iso(ts), point.get("mode"), point.get("effective_profile"),
+                point.get("hottest_temp"), int(bool(point.get("critical"))),
+                fan_id, row.get("duty"), row.get("requested"), row.get("rpm"),
+                "", "",
+            )))
+        for sensor_id in sensor_ids:
+            row = by_ts_sensor.get((ts, sensor_id)) or {}
+            lines.append(",".join(_csv_cells(
+                _iso(ts), point.get("mode"), point.get("effective_profile"),
+                point.get("hottest_temp"), int(bool(point.get("critical"))),
+                "", "", "", "", sensor_id, row.get("value"),
+            )))
+    return "\n".join(lines) + "\n"
 
 
 def _iso(ts):

@@ -8,6 +8,7 @@ import {
   client,
   DaemonError,
   request,
+  type Capabilities,
   type Config,
   type FullSnapshot,
   type Live,
@@ -15,6 +16,7 @@ import {
 import { mutate, useConfig } from "./stores/configStore";
 import { checkStale, useConnection } from "./stores/connectionStore";
 import { useLive } from "./stores/liveStore";
+import { useUI } from "./stores/uiStore";
 import { connect } from "./stores/connect";
 import {
   deletePoint,
@@ -60,6 +62,7 @@ beforeEach(() => {
   };
   useConfig.setState({ config: null, snapshot: null, busy: false });
   useLive.setState({ live: null, history: [] });
+  useUI.setState({ toast: null });
   useConnection.setState({
     status: "reconnecting",
     capabilities: null,
@@ -164,6 +167,22 @@ describe("acknowledged configuration", () => {
       code: "NOT_FOUND",
     });
   });
+  it("reports a mutation refused while disconnected", async () => {
+    useConnection.setState({ status: "reconnecting" });
+    await expect(mutate("config", { max_duty: 80 })).rejects.toThrow(
+      "Wait for a current daemon connection",
+    );
+    expect(useUI.getState().toast).toBe("Wait for a current daemon connection");
+    expect(window.__fanControl!.call).not.toHaveBeenCalled();
+  });
+  it("names the in-flight save when a second mutation is refused", async () => {
+    useConfig.setState({ busy: true });
+    await expect(mutate("config", { max_duty: 80 })).rejects.toThrow(
+      "Another change is still being saved",
+    );
+    expect(useUI.getState().toast).toBe("Another change is still being saved");
+    expect(window.__fanControl!.call).not.toHaveBeenCalled();
+  });
 });
 
 describe("connection lifecycle", () => {
@@ -214,6 +233,132 @@ describe("connection lifecycle", () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(useConnection.getState().status).toBe("connected");
     stop();
+  });
+});
+
+describe("consent gate", () => {
+  const renderWithLive = async (live: Partial<Live>) => {
+    window.__fanControl!.call = vi.fn(async (method: string) => {
+      if (method === "live")
+        return { ...structuredClone(fixture.live), ...live };
+      if (!(method in fixture))
+        throw new DaemonError(`Unsupported ${method}`, "UNSUPPORTED");
+      return structuredClone(fixture[method as keyof typeof fixture]);
+    });
+    root = createRoot(container);
+    await reactAct(async () => root!.render(<App />));
+    await flush();
+  };
+  it("says so while firmware still owns the fans", async () => {
+    await renderWithLive({
+      control_engaged: false,
+      consent_pending: true,
+      configured_mode: "curve",
+      policy_source: "configured",
+    });
+    expect(container.textContent).toContain("Firmware is controlling the fans");
+    expect(container.textContent).toContain("saved curve mode");
+    // The footer names the same controller: "Daemon owns control" here would
+    // contradict the notice two lines above it.
+    expect(container.textContent).toContain("Firmware owns the fans");
+    expect(container.textContent).not.toContain("Daemon owns control");
+  });
+  it("stays quiet once a mode has been set", async () => {
+    await renderWithLive({
+      control_engaged: true,
+      consent_pending: false,
+      configured_mode: "curve",
+      policy_source: "configured",
+    });
+    expect(container.textContent).not.toContain("Firmware is controlling the fans");
+    expect(container.textContent).toContain("Daemon owns control");
+  });
+  it("stays quiet when the mode is released on purpose", async () => {
+    await renderWithLive({
+      control_engaged: false,
+      consent_pending: false,
+      configured_mode: "released",
+    });
+    expect(container.textContent).not.toContain("Firmware is controlling the fans");
+  });
+  it("stays quiet while a rule drives the fans", async () => {
+    // A saved mode nobody engaged, but automation has taken over the duties:
+    // firmware is not the one in charge, so the notice would be a lie. The
+    // daemon's own predicate is what decides, not the client's reading of
+    // control_engaged plus the saved mode.
+    await renderWithLive({
+      control_engaged: false,
+      consent_pending: false,
+      configured_mode: "curve",
+      policy_source: "rule:gpu_warm",
+    });
+    expect(container.textContent).not.toContain("Firmware is controlling the fans");
+    expect(container.textContent).toContain("Rule gpu_warm drives");
+  });
+});
+
+describe("manual duty floor", () => {
+  const manual = () => {
+    const cfg = config();
+    cfg.mode = "manual";
+    cfg.fans.fan1.control = { type: "manual", target: 0 };
+    return cfg;
+  };
+  beforeEach(() => {
+    // The app loads its config from the daemon once connected, so the replies
+    // have to carry the manual fan too - seeding the store alone is undone by
+    // the first snapshot.
+    window.__fanControl!.call = vi.fn(async (method: string) => {
+      if (!(method in fixture))
+        throw new DaemonError(`Unsupported ${method}`, "UNSUPPORTED");
+      const reply = structuredClone(fixture[method as keyof typeof fixture]);
+      if (method === "snapshot") {
+        const snap = reply as unknown as FullSnapshot;
+        const cfg = snap.config!;
+        cfg.mode = "manual";
+        cfg.fans.fan1.control = { type: "manual", target: 0 };
+      }
+      return reply;
+    });
+    useConfig.setState({
+      config: manual(),
+      snapshot: fixture.snapshot as unknown as FullSnapshot,
+    });
+    useConnection.setState({
+      status: "connected",
+      capabilities: fixture.capabilities as unknown as Capabilities,
+    });
+  });
+  it("shows the floor the daemon publishes, not the stored 0%", async () => {
+    window.location.hash = "/fans";
+    root = createRoot(container);
+    await reactAct(async () => root!.render(<App />));
+    await flush();
+    const floor = String(fixture.capabilities.manual_min_duty);
+    const slider = container.querySelector<HTMLInputElement>(
+      'input[type="range"]',
+    )!;
+    expect(slider.min).toBe(floor);
+    expect(slider.value).toBe(floor);
+    expect(container.textContent).toContain(`Manual target (min ${floor}%)`);
+  });
+  it("refuses to step the manual target below the floor", async () => {
+    window.location.hash = "/fans";
+    root = createRoot(container);
+    await reactAct(async () => root!.render(<App />));
+    await flush();
+    await reactAct(async () => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "[", bubbles: true }),
+      );
+    });
+    expect(window.__fanControl!.call).toHaveBeenCalledWith(
+      "set",
+      expect.objectContaining({
+        fan: 1,
+        pct: fixture.capabilities.manual_min_duty,
+      }),
+    );
   });
 });
 

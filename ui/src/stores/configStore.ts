@@ -19,11 +19,19 @@ export async function mutate(
   message = "Changes saved",
 ) {
   const { config, busy } = useConfig.getState();
-  if (!config || busy || useConnection.getState().status !== "connected")
-    throw new DaemonError(
-      "Wait for a current daemon connection",
+  const connected = useConnection.getState().status === "connected";
+  if (!config || busy || !connected) {
+    // act() discards the rejection, so the refusal has to be reported here or
+    // the control looks dead.
+    const error = new DaemonError(
+      busy
+        ? "Another change is still being saved"
+        : "Wait for a current daemon connection",
       "UNAVAILABLE",
     );
+    tell(error.message);
+    throw error;
+  }
   useConfig.setState({ busy: true });
   try {
     const reply = await client.mutate(method, params, config.revision);

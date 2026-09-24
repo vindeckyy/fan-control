@@ -13,7 +13,6 @@ import os
 import pathlib
 import signal
 import sys
-import tempfile
 
 _ROOT = pathlib.Path(__file__).resolve().parent
 for _candidate in (_ROOT, pathlib.Path("/usr/local/lib/fan-control"), pathlib.Path("/usr/lib/fan-control")):
@@ -24,7 +23,7 @@ for _candidate in (_ROOT, pathlib.Path("/usr/local/lib/fan-control"), pathlib.Pa
 
 from fan_backend import DemoBackend, detect_backend
 from fan_controller import FanController
-from fan_runtime import runtime_dir
+from fan_runtime import caller_chosen_paths, runtime_dir, scoped_data_dir
 
 
 def _write_console(text):
@@ -57,7 +56,15 @@ def _headless_smoke(args):
     config_path = pathlib.Path(args.config)
     backend = DemoBackend() if args.demo else detect_backend(args.backend, args.device)
     rdir = runtime_dir(demo=args.demo, override=args.runtime_dir)
-    controller = FanController(backend=backend, config_path=config_path, runtime_dir=rdir, demo=args.demo)
+    controller = FanController(
+        backend=backend,
+        config_path=config_path,
+        runtime_dir=rdir,
+        demo=args.demo,
+        # An explicit --runtime-dir is a private instance: keep its history out
+        # of the machine-wide database (tick_history() below would write it).
+        data_dir=scoped_data_dir(rdir, args.runtime_dir, demo=args.demo),
+    )
     try:
         controller.tick_sensors()
         controller.tick_readback()
@@ -104,16 +111,25 @@ def main():
     parser.add_argument(
         "--backend",
         choices=("auto", "tuxedo_io", "clevo_acpi", "windows_ec", "windows_wmi"),
-        default="auto",
+        default=None,
+        help="force a backend (or set FAN_CONTROL_BACKEND); auto detects hardware",
     )
     parser.add_argument("--runtime-dir")
     args = parser.parse_args()
-    if args.demo and args.config == default_config and "FAN_CONTROL_CONFIG" not in os.environ:
-        args.config = (
-            str(pathlib.Path(tempfile.gettempdir()) / "fan-control-demo.json")
-            if sys.platform == "win32"
-            else "/tmp/fan-control-demo.json"
+    refused = caller_chosen_paths(args, default_config)
+    if refused:
+        sys.exit(
+            "refusing " + " and ".join(refused) + ": this is running as root, and an "
+            "unprivileged caller can pass these through pkexec or sudo, which would let them "
+            "choose where root reads and writes; run without them, or set FAN_CONTROL_CONFIG, "
+            "FAN_CONTROL_RUNTIME or FAN_CONTROL_DEVICE instead"
         )
+    if args.demo and args.config == default_config and "FAN_CONTROL_CONFIG" not in os.environ:
+        # The demo config belongs with the rest of the demo's state, which also
+        # keeps it out of a predictable path in a shared temporary directory.
+        # A private instance keeps everything - config, controller, history -
+        # inside the runtime directory it was pointed at.
+        args.config = str(runtime_dir(demo=True, override=args.runtime_dir) / "config.json")
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     if args.headless_smoke:
         try:

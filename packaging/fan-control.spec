@@ -7,6 +7,8 @@ Summary:        Safety-focused Linux fan-control daemon and native WebKitGTK wor
 License:        MIT
 URL:            https://github.com/vindeckyy/fan-control
 Source0:        %{name}-%{version}.tar.gz
+# Build the tarball with `make dist`; the version comes from fan_policy.py,
+# which scripts/check_versions.py keeps in sync with this spec's Version:.
 
 BuildArch:      x86_64
 BuildRequires:  python3-devel
@@ -32,6 +34,8 @@ dashboard for compatible Clevo and Tongfang embedded controller interfaces.
 %autosetup
 
 %build
+# Builds the dashboard from ui/src, so the build environment needs the npm
+# registry (or a populated cache): %make_build runs `npm ci`.
 %make_build ui
 
 %check
@@ -40,10 +44,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v
 cd ui && npm test
 
 %install
-%make_install PREFIX=/usr
-mkdir -p %{buildroot}%{_unitdir}
-mv %{buildroot}/etc/systemd/system/fan-daemon.service %{buildroot}%{_unitdir}/fan-daemon.service
-mkdir -p %{buildroot}%{_sysconfdir}/fan-control.d
+%make_install PREFIX=/usr UNITDIR=%{buildroot}%{_unitdir}
 
 
 %pre
@@ -74,5 +75,10 @@ getent group fan-control >/dev/null || groupadd -r fan-control
 %{_prefix}/lib/sysusers.d/%{name}.conf
 
 %changelog
+* Fri Sep 18 2026 Fan Control Community <fan-control@community.org> - 2.0.1-1
+- Windows: real Uniwill/Tongfang WMI fan control, tachometers, and
+  scheduled-task service setup.
+- Cross-platform test suite and documentation updates.
+
 * Thu Sep 03 2026 Fan Control Community <fan-control@community.org> - 2026.9.1-1
 - Initial RPM packaging release.

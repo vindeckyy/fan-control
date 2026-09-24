@@ -2,6 +2,8 @@
  * Windows Launcher for Fan Control
  * Launches the appropriate Python script (fan-gui.py, fan-ctl.py, fan-daemon.py)
  * finding Python in bundled portable directory, venv, PATH, or standard Windows locations.
+ *
+ * Source-tree launcher only; release builds use PyInstaller (fan-control-onefile.spec).
  */
 
 #ifndef UNICODE

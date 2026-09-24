@@ -14,6 +14,7 @@
     ],
     "backend": "demo",
     "fan_count": 2,
+    "manual_min_duty": 15,
     "demo": true
   },
   "snapshot": {
@@ -512,7 +513,10 @@
     "notifications": [],
     "config_revision": 4,
     "seq": 1,
-    "timestamp": 1788616761.4651568
+    "timestamp": 1788616761.4651568,
+    "control_engaged": true,
+    "consent_pending": false,
+    "ec_released": false
   },
   "sensors.list": {
     "sensors": [
@@ -1193,6 +1197,7 @@
       ],
       "backend": "demo",
       "fan_count": 2,
+      "manual_min_duty": 15,
       "demo": true
     },
     "sensors": [
@@ -1241,7 +1246,7 @@
     "runtime": {
       "overrides": {},
       "missing_temp_ticks": 0,
-      "released_for_fault": false
+      "ec_released": false
     },
     "history": {
       "persist": true,

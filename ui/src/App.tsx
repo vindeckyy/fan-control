@@ -4,6 +4,7 @@ import { connect } from "./stores/connect";
 import { useConfig } from "./stores/configStore";
 import { useConnection } from "./stores/connectionStore";
 import { useLive } from "./stores/liveStore";
+import type { Live } from "./client";
 import { toggleSidebar, useUI } from "./stores/uiStore";
 import { TempBadge, Skeleton } from "./components/ui";
 import Overview from "./pages/Overview";
@@ -35,6 +36,28 @@ const views = [
   Settings,
   Diagnostics,
 ];
+/** Who is actually in charge of the fans right now.
+ *
+ * The sidebar used to claim "Daemon owns control" unconditionally, which reads
+ * as a contradiction next to the consent notice ("Firmware is controlling the
+ * fans") and hides the case where a rule or schedule took over. All three
+ * answers come from the daemon's own fields, so the footer cannot disagree with
+ * the notice or the status strip.
+ */
+export function controlOwner(live: Live | null): string {
+  if (!live) return "Daemon owns control";
+  if (live.consent_pending) return "Firmware owns the fans";
+  const source = live.policy_source || "";
+  if (source.startsWith("rule:")) {
+    const ids = source.slice("rule:".length);
+    return ids ? `Rule ${ids} drives` : "A rule drives";
+  }
+  if (source.startsWith("schedule:")) {
+    const ids = source.slice("schedule:".length);
+    return ids ? `Schedule ${ids} drives` : "A schedule drives";
+  }
+  return "Daemon owns control";
+}
 function Workspace() {
   const collapsed = useUI((s) => s.collapsed),
     toast = useUI((s) => s.toast);
@@ -87,7 +110,7 @@ function Workspace() {
         <button onClick={() => useUI.setState({ palette: true })}>
           Commands <small>Ctrl K</small>
         </button>
-        <small className="sidebar-foot">Daemon owns control</small>
+        <small className="sidebar-foot">{controlOwner(live)}</small>
       </aside>
       <div className="workarea">
         <header className="status-strip">
@@ -122,6 +145,14 @@ function Workspace() {
           <div className="notice warning">
             Control temperature unavailable. See Diagnostics for fallback
             status.
+          </div>
+        )}
+        {live?.consent_pending && (
+          <div className="notice warning" role="status">
+            Firmware is controlling the fans. Your saved
+            {` ${live.configured_mode} `}mode starts applying again once you set
+            a mode in the dashboard; until then the fan speeds you see follow
+            the firmware's curve.
           </div>
         )}
         <main

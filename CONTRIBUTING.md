@@ -19,12 +19,20 @@ reproduce. Remove serial numbers and other personal information from logs.
 Linux:
 
 ```bash
-python3 -m py_compile fan_backend.py fan_policy.py fan_runtime.py fan_controller.py fan_rpc.py fan_diagnostics.py fan-daemon.py fan-gui.py fan-ctl.py fan_gtk.py test_fan_control.py
+python3 -m py_compile fan_*.py fan-*.py test_*.py
 python3 -m unittest -v
 make lint
-python3 scripts/check_versions.py
 cd ui && npm ci && npm test && npm run build
 ```
+
+`make lint` runs `ruff` plus the packaging checks (`check_versions.py` and
+`check_inventories.py`); keep them green when a module is added or a version is
+bumped.
+
+`ui/dist` is the committed dashboard bundle: any change under `ui/src` must be
+followed by `cd ui && npm run build` and the rebuilt files committed with it,
+or the shipped dashboard keeps serving the previous build. `make clean` leaves
+`ui/dist` alone for that reason.
 
 Windows (PowerShell):
 
@@ -32,6 +40,7 @@ Windows (PowerShell):
 python -m unittest -v
 ruff check .
 python scripts\check_versions.py
+python scripts\check_inventories.py
 python fan-gui.py --demo --headless-smoke
 pyinstaller --clean -y packaging\windows\fan-control-pyinstaller.spec
 ```
@@ -42,7 +51,7 @@ PyInstaller build on `windows-latest`.
 For dashboard changes, also run:
 
 ```bash
-FAN_CONTROL_CONFIG=/tmp/fan-control-demo.json python3 fan-gui.py --demo
+python3 fan-gui.py --demo
 ```
 
 Verify both desktop and ~900px tiled layouts, manual control, automatic
@@ -66,7 +75,7 @@ changes, and clearly call out anything that could not be tested physically.
 
 ## Releasing
 
-When bumping versions, update `packaging/PKGBUILD`, `packaging/fan-control.spec`, `packaging/debian/changelog`, and `packaging/org.community.FanControl.metainfo.xml`, then verify with:
+When bumping versions, update `fan_policy.py` (`APP_VERSION` is the reference), `ui/package.json` and `ui/package-lock.json` (npm rewrites neither from the other), `packaging/PKGBUILD`, `packaging/fan-control.spec`, `packaging/debian/changelog`, `packaging/org.community.FanControl.metainfo.xml` (newest release first), `packaging/windows/launcher.rc` (both the numeric `FILEVERSION`/`PRODUCTVERSION` keywords and the `FileVersion`/`ProductVersion` strings Explorer shows), `packaging/windows/manifest.xml`, the `tag` input default in `.github/workflows/release.yml`, and the release filenames in `README.md`, then verify with:
 
 ```bash
 python3 scripts/check_versions.py

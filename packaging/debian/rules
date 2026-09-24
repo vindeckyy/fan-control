@@ -14,4 +14,11 @@ override_dh_auto_test:
 	cd ui && npm test
 
 override_dh_auto_install:
-	$(MAKE) install DESTDIR=debian/fan-control PREFIX=/usr
+	# The Makefile's default UNITDIR is /etc/systemd/system, which packages must
+	# not write to; install into /lib/systemd/system so debhelper's systemd
+	# helpers own the unit (the RPM spec passes the same UNITDIR override). With
+	# debhelper-compat 13, dh_installsystemd runs in the default
+	# sequence, so the .deb enables and starts fan-daemon on install - matching
+	# the RPM's %systemd_post - and unit upgrades replace the file instead of
+	# leaving a stale copy behind.
+	$(MAKE) install DESTDIR=debian/fan-control PREFIX=/usr UNITDIR=debian/fan-control/lib/systemd/system

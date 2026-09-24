@@ -2,13 +2,19 @@
 
 Date of handoff: 2026-09-05. Branch: `main`, working tree has large uncommitted changes (do not commit unless the user asks).
 
+> **Superseded (2026-09-23):** this is an archived handoff, kept for its design
+> record and root-cause diagnoses. The work it describes has since shipped:
+> every suite is green, `ruff check .` is clean, and the Phase-1 tasks in §5 are
+> done. §3–§5 below are historical — do not treat their numbers or open items as
+> current. For the verified state see [v2-verification.md](v2-verification.md).
+
 ## 1. Mission
 
 Execute the plan in the user's pasted document: *"fan-control v2: Full Product, UI, Daemon, and Architecture Redesign"*. The original paste lives at
 `/home/hayden/.zcode/tmp/paste-attachments/2026-09-05/pasted-text-20260905-082138-492b3ca0.txt`
 (tmp dir — copy it into the repo, e.g. `docs/v2-plan.md`, before it gets cleaned). It defines 7 phases and gates A–F. Section 38 gives the implementation order; section 40 the definition of done.
 
-**Hard constraint discovered early:** the existing test file `test_fan_control.py` (1868 lines, 110 tests) pins legacy internals — `controller.state[...]` dict access, profile↔curve sync, `_missing`/`_released_for_fault` attributes, legacy RPC shapes, GTK header keys. All of these must keep passing. Therefore v2 was built as: **v2 config document is canonical; legacy surfaces are adapters over it.**
+**Hard constraint discovered early:** the existing test file `test_fan_control.py` (1868 lines, 110 tests) pins legacy internals — `controller.state[...]` dict access, profile↔curve sync, `_missing`/`_ec_released` attributes, legacy RPC shapes, GTK header keys. All of these must keep passing. Therefore v2 was built as: **v2 config document is canonical; legacy surfaces are adapters over it.**
 
 ## 2. Architecture as implemented
 
@@ -40,11 +46,11 @@ fan_policy — v2 schema/migration/validation/atomic save + legacy helpers + APP
 - All mutating handlers: `_require_revision(params)` (honors `expected_revision`, raises `RpcError(REVISION_CONFLICT)`) then `_commit(changed)` → bump revision + `save_document` + reply `{ok, config_revision, changed}`.
 - New RPC: `capabilities, fans.list/rename/configure/test, curves.list/set/assign/delete(id+force; legacy name path keeps force=True), sensors.list, rules.list/set/delete/test, schedule.get/set, history.query/stats, diagnostics.snapshot/decisions`. `fans.test` stores `_overrides[fan_id] = {duty, expires}` (epoch-based; daemon-owned expiry).
 - `tick_control()`: builds context (cpu/gpu via `self.cpu_temp()/self.gpu_temp()` — tests patch these), calls engine, updates `_rule_state`, handles fault-release/recovery exactly like legacy decide() did, writes, records traces into `_decisions` deque (600). Returns `TickResult` exposing legacy attrs (`.action .writes .duties .critical .missing_temp`) + `.engine`.
-- `live_snapshot()`: legacy keys + `seq, timestamp, config_revision, effective_mode/profile, policy_source, active_rules, configured_mode/profile, backend_state`.
+- `live_snapshot()`: legacy keys + `seq, timestamp, config_revision, effective_mode/profile, policy_source, active_rules, configured_mode/profile, backend_state, ec_released, control_engaged, consent_pending`. The last two are the consent gate: firmware owns the fans at the start of every daemon session, so a saved `manual`/`curve` mode is not applied until a mode is set in that session (`control_engaged`), and `consent_pending` is the control loop's own suppression predicate — true exactly while configured duties are being skipped for want of consent, false as soon as a rule or schedule drives. Clients (dashboard notice, `fan-ctl status` hint, sidebar footer) report that predicate verbatim instead of deriving their own.
 - Default data dir: `/var/lib/fan-control` (env `FAN_CONTROL_DATA_DIR`, `--data-dir` flag; demo→runtime dir). History failure degrades, never crashes (non-root test proved this).
 
 ### Engine (fan_engine.py)
-Pure `evaluate(config, context, runtime)`; precedence chain implemented: safety(critical→100, bypasses caps/bounds/overrides/rules) > temp overrides > rule overlay > schedule overlay > configured mode/profile > per-fan control (linked→hottest+profile curve, profile→side temp+profile curve with cross-side fallback, curve→curve_ref+its temp_source, manual→target·cap/100) > fan min/max bounds > hysteresis (vs readback duty; critical always writes). Missing temps in auto → idle, release after 3 (`firmware_fallback`). Decision trace per fan with all §2 fields.
+Pure `evaluate(config, context, runtime)`; precedence chain implemented: safety(critical→100, bypasses caps/bounds/overrides/rules) > temp overrides > rule overlay > schedule overlay > configured mode/profile > per-fan control (linked→hottest+profile curve, profile→side temp+profile curve with cross-side fallback, curve→curve_ref+its temp_source, manual→target·cap/100) > fan min/max bounds > hysteresis (vs readback duty; critical and explicit setpoints always write). Missing temps in auto → idle, release after 3 (`firmware_fallback`). Decision trace per fan with all §2 fields.
 
 ### Rules/schedule (fan_rules.py)
 - States: inactive/sustaining/active/cooldown/applied/shadowed. Overlays come from ALL active rules each tick (not just transition); arbitration by (safety_class desc, priority desc, config order asc) per output key. Cooldown gates re-fire. `on_startup` fires once per daemon run. Triggers: temp_above/below, rpm_below, time_range (midnight-crossing: window on day D covers D start→D+1 end; implementation checks `today in days and min>=start` OR `yesterday in days and min<end` when start>end), on_startup. Actions: set_profile, set_mode, set_duty (overlay keys `fan{id}`), notify, run_command (allowlist enforcement NOT yet implemented daemon-side — plan §6.4; commands currently only surfaced in engine result).
@@ -54,14 +60,14 @@ Pure `evaluate(config, context, runtime)`; precedence chain implemented: safety(
 - `RpcError(message, code)`; codes: INVALID_ARGUMENT, NOT_FOUND, REVISION_CONFLICT, UNSUPPORTED, BACKEND_ERROR, PERMISSION_DENIED, CONFIG_ERROR, HISTORY_UNAVAILABLE. Server replies `{"ok":false,"error":{"code","message"}}` for RpcError, plain string otherwise (legacy). Client raises `RpcError` (subclass of RuntimeError — legacy `assertRaises(RuntimeError)` still passes).
 - `fan_gtk.py`: `INJECT` JS converts `__fan_error` objects → `Error` with `.code`; `_on_message` catches RpcError → returns `{"__fan_error": {...}}` as result. `READONLY_METHODS` frozenset guards push_full. Window now 1280×800 default, min 720×480.
 
-## 3. Current state (verified)
+## 3. Current state (verified at handoff time — superseded, see banner)
 
 - **Legacy suite: 110/110 PASS.** `ruff check .` clean.
 - **New suite `test_fan_control_v2.py`: 88 tests, 77 pass, 11 fail (7 FAIL / 4 ERROR).**
 - Load order in v2 test file matters (importlib `load()` + sys.modules identity): `policy, backend, rpc, rules, engine, history, controller`. Do not reorder — `RpcError`/`FanBackendError` identity across modules depends on it.
 - Everything is UNCOMMITTED. `git status` shows modified: fan_policy, fan_controller, fan_rpc, fan_gtk, fan-daemon; new: fan_engine, fan_rules, fan_history, test_fan_control_v2.
 
-## 4. The 11 remaining v2 test failures — root causes already diagnosed
+## 4. The 11 remaining v2 test failures — root causes already diagnosed (superseded: all fixed, see banner)
 
 Fix source first, then tests; do not just adjust expectations where the source is wrong.
 
@@ -85,7 +91,7 @@ Fix source first, then tests; do not just adjust expectations where the source i
 
 **After these fixes:** re-run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest` (both files) and `ruff check .`.
 
-## 5. Remaining Phase 1 tasks (before Gate A)
+## 5. Remaining Phase 1 tasks (before Gate A) — all done (superseded, see banner)
 
 1. Makefile `install:` — add `fan_rules.py fan_engine.py fan_history.py` to the `install -m644` LIBDIR line.
 2. `.github/workflows/ci.yml` — add the three new files to the `py_compile` list; add a step `python -c "import sqlite3"` (plan §33).

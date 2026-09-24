@@ -24,7 +24,9 @@ optdepends=(
     'polkit: optional policykit rule support'
     'nvidia-utils: NVIDIA GPU temperature telemetry via nvidia-smi'
 )
-backup=('etc/fan-control.json')
+# No backup= entry: the package ships no config file. The daemon creates
+# /etc/fan-control.json at runtime, and pacman only protects files that are
+# part of the package payload, so a backup entry here would be an inert no-op.
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
@@ -42,7 +44,9 @@ check() {
 
 package() {
     cd "$pkgname-$pkgver"
-    make DESTDIR="$pkgdir" PREFIX=/usr install
+    # The Makefile's default UNITDIR is /etc/systemd/system, which pacman treats
+    # as a config file: a unit there shadows /usr/lib and is never upgraded.
+    make DESTDIR="$pkgdir" PREFIX=/usr UNITDIR="$pkgdir/usr/lib/systemd/system" install
     install -Dm644 packaging/sysusers.conf "$pkgdir/usr/lib/sysusers.d/fan-control.conf"
-    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE" 2>/dev/null || true
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

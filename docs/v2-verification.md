@@ -45,6 +45,40 @@ Python 3.12.10:
 | Service install | `install-service-windows.ps1` registered `FanControlDaemon` (SYSTEM, at startup) against the project `.venv`; uninstall unregisters and releases manual EC control |
 | Runtime IPC | Official CPython Windows builds do not expose `socket.AF_UNIX` on this system, so the loopback TCP port-file channel is the production path |
 
+> **Update (2026-09):** the Windows control channel is now the named pipe
+> `\\.\pipe\fan-control-rpc`; the run directory names the pipe endpoint
+> (the literal `pipe` for the default name) instead of holding a port, so a
+> client given only the run directory reaches a daemon started with
+> `--pipe-name`. Loopback TCP remains only as a fallback for Python builds with
+> neither `AF_UNIX` nor named pipes. The row above records what was verified at
+> the time.
+
+> **Update (2026-09):** the GUI-bridge row is superseded in the same way: the
+> dashboard document now requires the per-run token the launcher puts in the
+> window URL, so `/index.html` without it answers 404 and "served correctly"
+> applies to a tokened request. Bundle assets (`bridge.js`, JS/CSS) stay public
+> — they hold no secret and cannot propagate a query string to subresource
+> loads. See `SECURITY.md`.
+
+> **Update (2026-09):** the Windows test suite now runs against the real
+> transport. Both cross-platform modules (`test_fan_control.py`,
+> `test_fan_control_v2.py`) namespace `rpc.PIPE_NAME` to a per-module,
+> per-process pipe (`setUpModule`, restored in `tearDownModule`), so their
+> default-pipe servers never target the production endpoint; servers that
+> coexist get a per-server unique name (`pipe_name_for`), and clients follow
+> the endpoint the server publishes rather than the bare default. Servers that
+> share a module-scoped name are sequential and joined by `close()`.
+> `test_fan_control_windows.py` has no `setUpModule` and relies instead on an
+> explicit unique `pipe_name` at every start — a no-name server added there
+> would claim the machine-wide pipe. Before this change three servers fell back
+> to loopback TCP, which masked named-pipe defects; a dedicated test now
+> asserts a no-name server must not target `\\.\pipe\fan-control-rpc`. The
+> suite passes while that pipe is held by a live daemon; the only non-zero exits
+> there are the two deliberate "already served" cases. The CI frozen-daemon
+> smoke likewise builds the onedir bundle, binds a unique pipe, waits for the
+> endpoint the daemon publishes, and fails if the client answers over anything
+> else (rc=0 positive / rc=1 negative).
+
 The probe and write tests are reproducible with elevated, temporary scripts;
 no permanent register changes were left behind, and EC automatic control was
 restored after each test.
@@ -99,7 +133,7 @@ python -m unittest -v
 ruff check .
 python scripts\check_versions.py
 python fan-gui.py --demo --headless-smoke
-pyinstaller --clean -y packaging\windows\fan-control-pyinstaller.spec
+python -m PyInstaller --clean -y packaging\windows\fan-control-pyinstaller.spec
 ```
 
 Start `python3 scripts/ui-demo.py` in one terminal, then run
@@ -146,8 +180,12 @@ combination of hardware, desktop portal, assistive technology, or window size.
   uses real Gio file writes with supplied destinations, bypassing the picker.
 - Debian was built on the available host with an unpacked dh-python toolchain,
   not a clean Debian chroot. It was not installed. Arch and RPM builds remain
-  unverified. The existing RPM spec references a missing `LICENSE`; the owner
-  must provide the intended license file before shipping an RPM.
+  unverified: this machine has no Linux packaging toolchain at all (no WSL
+  distribution; `dpkg-buildpackage`, `rpmbuild` and `makepkg` are absent), so
+  the RPM spec's `%license LICENSE` is satisfied by the repository's `LICENSE`
+  and `packaging/debian/copyright` supplies the Debian-policy file, but
+  neither file has been consumed by its packager — `dh_installdocs` reads
+  `debian/copyright` only at build time.
 - Vite 6 and Vitest 2 remain as required by the plan. The full npm audit reports
   five development-tool advisories (three moderate, one high, one critical).
   The newly added router was upgraded to 7.18.3; the production audit is clean.

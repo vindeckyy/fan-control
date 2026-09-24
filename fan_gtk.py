@@ -22,10 +22,22 @@ gi.require_version("Soup", "3.0")
 from gi.repository import Gio, GLib, Gtk, Soup, WebKit
 from gi.repository import JavaScriptCore as JSC
 
+from fan_alerts import DesktopAlerts
 from fan_backend import DemoBackend
 from fan_controller import FanController
+from fan_diagnostics import diagnostic_export
+from fan_hostops import (
+    CURVE_IMPORT_NAME,
+    DIAGNOSTICS_EXPORT_NAME,
+    DIALOG_METHODS,
+    HISTORY_EXPORT_NAME,
+    curve_export_name,
+    curve_export_text,
+    curve_import_params,
+    export_history_csv,
+)
 from fan_rpc import RpcClient, RpcError, control_socket_path
-from fan_runtime import runtime_dir
+from fan_runtime import runtime_dir, targets_installed_daemon
 
 APP_ID = "org.community.FanControl"
 SCHEME = "fancontrol"
@@ -100,7 +112,7 @@ class FanApplication(Gtk.Application):
         self.status_label = None
         self.stop = threading.Event()
         self.runtime = runtime_dir(demo=args.demo, override=args.runtime_dir)
-        self._notified_critical = False
+        self._alerts = DesktopAlerts(self._send_desktop_alert)
 
     def do_activate(self):
         if self.window:
@@ -117,7 +129,6 @@ class FanApplication(Gtk.Application):
         self._build_window()
         self._start_loops()
         GLib.timeout_add(500, self._push_live)
-        GLib.timeout_add(2000, self._push_history)
         self.window.present()
 
     def _fatal_window(self, message):
@@ -149,11 +160,20 @@ class FanApplication(Gtk.Application):
             try:
                 client.connect()
             except (ConnectionError, FileNotFoundError):
-                try:
-                    subprocess.run(["systemctl", "start", "fan-daemon"], capture_output=True, timeout=30)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                for _ in range(20):
+                # The installed unit runs on the default runtime directory and
+                # socket. A client started against an explicit --runtime-dir is
+                # aimed at some other instance: starting the system service
+                # would create a daemon it never asked for (and cannot reach),
+                # so fail immediately instead of waiting for it.
+                installed = targets_installed_daemon(self.args)
+                attempts = 0
+                if installed:
+                    try:
+                        subprocess.run(["systemctl", "start", "fan-daemon"], capture_output=True, timeout=30)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    attempts = 20
+                for _ in range(attempts):
                     time.sleep(0.5)
                     try:
                         client.connect()
@@ -161,8 +181,13 @@ class FanApplication(Gtk.Application):
                     except (ConnectionError, FileNotFoundError):
                         continue
                 else:
+                    if installed:
+                        raise RuntimeError(
+                            "fan-daemon is not running; start it with: systemctl start fan-daemon"
+                        )
                     raise RuntimeError(
-                        "fan-daemon is not running; start it with: systemctl start fan-daemon"
+                        f"no fan-daemon is listening on {sock_path}; start one against "
+                        f"--runtime-dir {self.runtime}"
                     )
             except PermissionError as exc:
                 raise RuntimeError(str(exc)) from exc
@@ -288,7 +313,7 @@ class FanApplication(Gtk.Application):
                 reply.return_value(JSC.Value.new_from_json(ctx, '{"ok":true}'))
                 self._eval_event("toast", {"message": "Diagnostics copied"})
                 return
-            if method in ("history.pick_export", "curves.pick_export", "curves.pick_import", "diagnostics.pick_export"):
+            if method in DIALOG_METHODS:
                 GLib.idle_add(self._file_op, method, params)
                 ctx = js_value.get_context()
                 reply.return_value(JSC.Value.new_from_json(ctx, json.dumps({"ok": True, "async": True})))
@@ -317,24 +342,21 @@ class FanApplication(Gtk.Application):
             return False
         dialog = Gtk.FileDialog()
         if method == "history.pick_export":
-            dialog.set_initial_name("fan-history.csv")
+            dialog.set_initial_name(HISTORY_EXPORT_NAME)
             dialog.save(self.window, None, lambda d, res: self._save_csv(d, res))
         elif method == "diagnostics.pick_export":
-            dialog.set_initial_name("fan-diagnostics.json")
+            dialog.set_initial_name(DIAGNOSTICS_EXPORT_NAME)
             dialog.save(self.window, None, lambda d, res: self._save_diagnostics(d, res))
         elif method == "curves.pick_export":
-            dialog.set_initial_name(f"{params.get('name', 'curve')}.json")
+            dialog.set_initial_name(curve_export_name(params))
             dialog.save(self.window, None, lambda d, res: self._save_curve(d, res, params))
         else:
+            dialog.set_initial_name(CURVE_IMPORT_NAME)
             dialog.open(self.window, None, lambda d, res: self._open_curve(d, res))
         return False
 
     def _diagnostic_export(self):
-        data = self._rpc.handle("diagnostics.snapshot", {})
-        data["daemon"].pop("config_path", None)
-        data.get("history", {}).pop("path", None)
-        data.pop("sensors", None)
-        return json.dumps(data, indent=2, default=str)
+        return diagnostic_export(self._rpc)
 
     def _save_diagnostics(self, dialog, result):
         try:
@@ -349,7 +371,7 @@ class FanApplication(Gtk.Application):
     def _save_csv(self, dialog, result):
         try:
             file = dialog.save_finish(result)
-            payload = self._rpc.handle("history.export", {})["csv"]
+            payload = export_history_csv(self._rpc)
             file.replace_contents(payload.encode(), None, False, Gio.FileCreateFlags.NONE, None)
             self._eval_event("toast", {"message": "History exported"})
         except GLib.Error:
@@ -361,7 +383,7 @@ class FanApplication(Gtk.Application):
         try:
             file = dialog.save_finish(result)
             exported = self._rpc.handle("curves.export", params)
-            file.replace_contents(json.dumps(exported, indent=2).encode(), None, False, Gio.FileCreateFlags.NONE, None)
+            file.replace_contents(curve_export_text(exported).encode(), None, False, Gio.FileCreateFlags.NONE, None)
             self._eval_event("toast", {"message": "Curve exported"})
         except GLib.Error:
             pass
@@ -373,9 +395,9 @@ class FanApplication(Gtk.Application):
             file = dialog.open_finish(result)
             _ok, contents, _etag = file.load_contents()
             data = json.loads(contents)
-            name = data.get("name") or pathlib.Path(file.get_basename()).stem
-            self._rpc.handle("curves.set", {"name": name, "points": data.get("points") or data.get("curve"), "temp_source": data.get("temp_source", "max")})
-            self._eval_event("toast", {"message": f"Imported {name}"})
+            curve = curve_import_params(data, file.get_basename())
+            self._rpc.handle("curves.set", curve)
+            self._eval_event("toast", {"message": f"Imported {curve['name']}"})
             self._push_full()
         except GLib.Error:
             pass
@@ -414,21 +436,6 @@ class FanApplication(Gtk.Application):
         self._maybe_notify(snap)
         return True
 
-    def _push_history(self):
-        if self.stop.is_set() or not self.webview:
-            return False
-        try:
-            payload = self._rpc.handle("history", {})
-        except Exception:
-            return True
-        hist = payload.get("history") or []
-        if not getattr(self, "_history_seeded", False):
-            self._history_seeded = True
-            self._eval_event("history", payload)
-        elif hist:
-            self._eval_event("history-append", hist[-1])
-        return True
-
     def _update_header_status(self, text):
         if self.status_label and self.status_label.get_text() != text:
             self.status_label.set_text(text)
@@ -459,23 +466,12 @@ class FanApplication(Gtk.Application):
         return True
 
     def _maybe_notify(self, snap):
-        temp = snap.get("control_temp")
-        critical = snap.get("critical_temp", 95)
-        enabled = (snap.get("alerts") or {}).get("desktop")
-        if temp is not None and temp >= critical and enabled and snap.get("critical_alerts", True) and not self._notified_critical:
-            self._notified_critical = True
-            notification = Gio.Notification.new("Fan Control")
-            notification.set_body(f"Critical control temperature: {temp:.1f}°C. Maximum cooling engaged.")
-            self.send_notification("critical-temp", notification)
-        if temp is not None and temp < critical - 5:
-            self._notified_critical = False
-        last = getattr(self, "_last_notification_seq", 0)
-        for event in snap.get("notifications", []):
-            if event["seq"] > last and enabled:
-                notification = Gio.Notification.new("Fan Control automation")
-                notification.set_body(event["message"])
-                self.send_notification("rule-" + event["rule"], notification)
-            self._last_notification_seq = max(getattr(self, "_last_notification_seq", 0), event["seq"])
+        self._alerts.maybe_notify(snap)
+
+    def _send_desktop_alert(self, title, body, key):
+        notification = Gio.Notification.new(title)
+        notification.set_body(body)
+        self.send_notification(key, notification)
 
     def _start_loops(self):
         if not self.controller:
@@ -546,7 +542,7 @@ class TrayApplication(Gtk.Application):
     def __init__(self, args):
         super().__init__(application_id=APP_ID + ".Tray", flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.args = args
-        self.runtime = runtime_dir(demo=False, override=args.runtime_dir)
+        self.runtime = runtime_dir(demo=args.demo, override=args.runtime_dir)
         self.config_path = pathlib.Path(args.config)
         self.popover = None
         self._bus = None
@@ -620,6 +616,11 @@ class TrayApplication(Gtk.Application):
         if self.args.demo:
             extra.append("--demo")
         extra.extend(["--config", str(self.args.config)])
+        if self.args.runtime_dir:
+            # The second dashboard must talk to the same instance this tray
+            # does: without the override it would target the default daemon
+            # (and fall back in-process when that one is not running).
+            extra.extend(["--runtime-dir", str(self.args.runtime_dir)])
         subprocess.Popen([sys.executable, sys.argv[0], *extra], start_new_session=True)
         self.popover.popdown()
 

@@ -35,19 +35,40 @@ REM Enable site-packages in embeddable Python by uncommenting 'import site' in p
 powershell -Command "$p = (Get-Item '%TARGET_DIR%\python\python3*._pth').FullName; (Get-Content $p) | Foreach-Object { $_ -replace '^#import site', 'import site' } | Set-Content $p"
 
 echo [4/5] Copying application files and executables...
+REM These four are build artifacts of `make windows-exe`, not of this script.
+REM Without them the bundle would announce itself ready while carrying no
+REM launcher at all, so fail before staging anything.
+for %%f in (fan-control.exe fan-gui.exe fan-ctl.exe fan-daemon.exe) do (
+    if not exist "%%f" (
+        echo [ERROR] %%f is missing. Build the executables first:  make windows-exe
+        pause
+        exit /b 1
+    )
+)
 copy /y "fan-control.exe" "%TARGET_DIR%\" >nul
 copy /y "fan-gui.exe" "%TARGET_DIR%\" >nul
 copy /y "fan-ctl.exe" "%TARGET_DIR%\" >nul
 copy /y "fan-daemon.exe" "%TARGET_DIR%\" >nul
 
-copy /y "*.py" "%TARGET_DIR%\" >nul
+REM Only the runtime and entry-point modules. A bare "*.py" would also ship the
+REM test suite, which a portable bundle has no use for.
+copy /y "fan_*.py" "%TARGET_DIR%\" >nul
+copy /y "fan-*.py" "%TARGET_DIR%\" >nul
 copy /y "requirements-windows.txt" "%TARGET_DIR%\" >nul
 copy /y "scripts\install-service-windows.ps1" "%TARGET_DIR%\" >nul
 copy /y "packaging\icons\fan-control.ico" "%TARGET_DIR%\" >nul
+REM MIT's notice has to accompany copies, and this folder is the copy a user
+REM downloads; nothing else in the bundle carries the licence text.
+copy /y "LICENSE" "%TARGET_DIR%\" >nul
 
 if exist "ui\dist" (
     mkdir "%TARGET_DIR%\ui\dist"
     xcopy /e /i /y "ui\dist" "%TARGET_DIR%\ui\dist" >nul
+) else (
+    echo [ERROR] ui\dist is missing, and the dashboard is part of the bundle.
+    echo         Build it first:  cd ui ^&^& npm ci ^&^& npm run build
+    pause
+    exit /b 1
 )
 
 echo [5/5] Installing pip and optional dependencies into portable bundle...

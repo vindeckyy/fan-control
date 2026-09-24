@@ -9,6 +9,11 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=fan-control
+# systemd creates RuntimeDirectory 0755 by default. Connect is authorized by
+# the socket's own 0660, not by directory traversal, so this is defense in
+# depth: it keeps the directory unlistable to other users and still blocks
+# them if the socket's chmod ever fails silently.
+RuntimeDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

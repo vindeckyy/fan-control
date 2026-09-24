@@ -1,0 +1,22 @@
+# ci.yml compares the committed dashboard bundle byte-for-byte against a fresh
+# `npm run build` in ui/, and the shipped archives embed those same files. vite
+# copies ui/index.html through with its line endings intact (only the tags it
+# injects get its own endings), so with core.autocrlf=true — the Git for Windows
+# default — a CRLF checkout made the build emit a mixed-ending bundle that read
+# as a modification and no longer matched the built archives.
+#
+# Pinning the build input and the generated bundle to LF keeps the worktree, the
+# stored blobs, the build output and the archives in one form, so the CI gate
+# means the same thing on every platform.
+#
+# Deliberately narrow: *.bat must stay CRLF for cmd.exe, and the binaries must
+# not be touched by text rules at all.
+ui/index.html text eol=lf
+ui/dist/**    text eol=lf
+
+# scripts/check_inventories.py byte-compares the files the Windows builder copies
+# into the bundle (and the release zip carries those same bytes), so a checkout
+# that changed their form would fail that check and ship the changed form. Pin the
+# text ones; the icon is binary and must stay untouched.
+scripts/install-service-windows.ps1 text eol=lf
+LICENSE                             text eol=lf

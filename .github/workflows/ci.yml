@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
+    # A tag is what gets released, so the suite has to see the tagged commit
+    # too: release.yml gates only the packaging invariants, and its artifact
+    # jobs rebuild the UI without comparing it to the committed bundle.
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -23,7 +27,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile
-        run: python -m py_compile fan_backend.py fan_policy.py fan_runtime.py fan_controller.py fan_rpc.py fan_diagnostics.py fan_rules.py fan_engine.py fan_history.py fan-daemon.py fan-gui.py fan-ctl.py fan_gtk.py fan_windows_gui.py test_fan_control.py test_fan_control_v2.py test_fan_control_windows.py
+        run: python -m py_compile fan_*.py fan-*.py test_*.py
       - name: SQLite support
         run: python -c "import sqlite3"
       - name: Test
@@ -47,6 +51,24 @@ jobs:
           npm ci
           npm test
           npm run build
+      - name: The committed dashboard bundle must match ui/src
+        run: |
+          # ui/dist is tracked and ships as-is to the AppImage and the packages,
+          # so a bundle that no longer matches its source is a broken release
+          # that no other job would notice.
+          if ! git diff --exit-code -- ui/dist; then
+            echo "::error::ui/dist is stale: run 'npm run build' in ui/ and commit the result"
+            exit 1
+          fi
+          # git diff cannot see a new content-hashed asset, and a bundle whose
+          # index.html references an asset that was never committed is exactly
+          # how the shipped dashboard ends up blank.
+          untracked="$(git ls-files --others --exclude-standard -- ui/dist)"
+          if [ -n "$untracked" ]; then
+            echo "::error::ui/dist has untracked files; commit them with the bundle:"
+            echo "$untracked"
+            exit 1
+          fi
 
   windows:
     name: Windows Build & Test
@@ -59,13 +81,97 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller -r requirements-windows.txt
+          python -m pip install pyinstaller -r requirements-windows.txt
       - name: Run Windows Test Suite
         run: python -m unittest discover -p "test_*.py" -v
+      - name: Windows backend unit coverage
+        run: python -m unittest test_fan_control_windows -v
       - name: Headless Smoke Test
         run: python fan-gui.py --demo --headless-smoke
       - name: Build PyInstaller Windows Executables
-        run: pyinstaller --clean -y packaging/windows/fan-control-pyinstaller.spec
+        run: python -m PyInstaller --clean -y packaging/windows/fan-control-pyinstaller.spec
+      - name: Verify frozen daemon smoke
+        run: |
+          # A trailing "&" is not backgrounding in PowerShell (it is a parse
+          # error), and --dry-run only loops the control path: it never serves
+          # RPC, so the CLI could never reach it. --backend demo is the
+          # documented no-EC mode that does serve, and the CLI probes the
+          # runtime directory it is given, so both sides must be pointed at one
+          # directory or the client would look in the machine-wide one. Config,
+          # data and runtime all stay under RUNNER_TEMP.
+          #
+          # --pipe-name is the same discipline for the transport: the default
+          # name is the one the installed daemon binds, and on a runner that
+          # already has one running the frozen daemon would fail its first
+          # CreateNamedPipeW with ERROR_ACCESS_DENIED and fall back to TCP --
+          # passing the smoke green over a transport this job never meant to
+          # test. The client needs no matching flag: the daemon publishes the
+          # name it bound in the control file.
+          $runDir = Join-Path $env:RUNNER_TEMP "fan-control-smoke"
+          # The job builds the onedir spec, whose COLLECT name is
+          # fan-control-windows: top-level dist/fan-daemon.exe only exists after
+          # the onefile build that release.yml runs, and dist/ is gitignored,
+          # so CI starts without one.
+          $log = Join-Path $env:RUNNER_TEMP "fan-control-daemon.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "fan-control-daemon.err.log"
+          $daemon = Start-Process -FilePath "dist/fan-control-windows/fan-daemon.exe" `
+            -ArgumentList "--backend", "demo", "--interval", "0.2", `
+              "--runtime-dir", $runDir, `
+              "--config", (Join-Path $runDir "config.json"), `
+              "--data-dir", (Join-Path $runDir "data"), `
+              "--pipe-name", "\\.\pipe\fan-control-ci-smoke" `
+            -RedirectStandardOutput $log -RedirectStandardError $errLog `
+            -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(20)
+            # GitHub runs PowerShell steps with $ErrorActionPreference = 'Stop',
+            # which promotes a native command's stderr to a terminating error:
+            # the probe is *expected* to fail until the daemon is listening, so
+            # without this the first attempt aborts the step and the retry loop
+            # below never gets a second one.
+            $probePref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+              do {
+                Start-Sleep -Milliseconds 250
+                $status = python fan-ctl.py status --json --runtime-dir $runDir 2>$null
+              } while (($LASTEXITCODE -ne 0) -and (Get-Date) -lt $deadline)
+            } finally {
+              $ErrorActionPreference = $probePref
+            }
+            if ($LASTEXITCODE -ne 0) {
+              # The retry loop above swallows the client's stderr, and the
+              # daemon's own output went to files, so re-run the client loudly
+              # and dump both: otherwise the job reports only "did not answer"
+              # and the cause (pipe already held, bind denied, crash on
+              # startup) never reaches the log.
+              $probePref = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              try {
+                $clientOut = python fan-ctl.py status --json --runtime-dir $runDir 2>&1 | Out-String
+              } finally {
+                $ErrorActionPreference = $probePref
+              }
+              $daemon.Refresh()
+              $state = if ($daemon.HasExited) { "exited with $($daemon.ExitCode)" } else { "still running" }
+              $out = if (Test-Path $log) { Get-Content $log -Raw } else { "(no stdout)" }
+              $err = if (Test-Path $errLog) { Get-Content $errLog -Raw } else { "(no stderr)" }
+              throw "the frozen daemon did not answer within 20 s ($state): $clientOut`n--- daemon stdout ---`n$out`n--- daemon stderr ---`n$err"
+            }
+            $parsed = $status | ConvertFrom-Json
+            if (-not $parsed.mode) { throw "status carried no mode: $status" }
+            # A numeric endpoint is the loopback-TCP fallback: the pipe bind was
+            # refused (typically the requested name was already held) and the
+            # smoke would otherwise pass while exercising a transport the
+            # Windows product does not ship.
+            $endpoint = (Get-Content (Join-Path $runDir "control.sock") -Raw).Trim()
+            if ($endpoint -match '^\d+$') {
+              throw "the frozen daemon fell back to loopback TCP (endpoint $endpoint)"
+            }
+            Write-Host "frozen daemon answered: mode=$($parsed.mode) endpoint=$endpoint"
+          } finally {
+            Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+          }
 
   lint:
     name: Lint & Style
@@ -90,3 +196,5 @@ jobs:
           python-version: "3.12"
       - name: Check version synchronization
         run: python3 scripts/check_versions.py
+      - name: Check packaging module inventories
+        run: python3 scripts/check_inventories.py

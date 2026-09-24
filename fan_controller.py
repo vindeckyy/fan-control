@@ -13,6 +13,7 @@ from __future__ import annotations
 import collections
 import copy
 import datetime
+import json
 import math
 import os
 import pathlib
@@ -27,8 +28,11 @@ from fan_history import HistoryStore
 from fan_policy import (
     APP_VERSION,
     FAN_IDS,
-    PROFILES,
+    LEGACY_MODE_MAP,
+    LEGACY_MODES,
+    MANUAL_MIN_DUTY,
     PROFILE_CYCLE,
+    PROFILES,
     PROTOCOL_VERSION,
     SAFE_MAX_DUTY,
     SCHEMA_VERSION,
@@ -36,6 +40,7 @@ from fan_policy import (
     _normalize_rule,
     config_payload,
     default_config_v2,
+    ec_sensor_records,
     history_csv,
     load_document,
     normalize_config,
@@ -47,12 +52,41 @@ from fan_policy import (
     scan_sensor_records,
     select_control_temp,
 )
-from fan_rpc import RpcError
+from fan_rpc import MAX_MESSAGE, RpcError, reply_too_large_message
 from fan_rules import local_now, validate_rule_payload
 
 HISTORY_LEN = 900
 DECISION_RING = 600
-LEGACY_MODE_MAP = {"curve": "auto", "manual": "manual", "released": "released"}
+
+# Clients cap reads at fan_rpc.MAX_MESSAGE, so a reply that does not fit is
+# refused wholesale. History is the only reply whose size scales with what the
+# caller asked for, so it downsamples itself instead of failing the request.
+_HISTORY_REPLY_BUDGET = MAX_MESSAGE - 65536
+_HISTORY_MIN_POINTS = 10
+#: Floor on one CSV row's bytes (each carries a timestamp, the tick's mode and
+#: profile, and an id and value), so an unpaged export can be refused from row
+#: counts alone instead of building a document the transport would discard.
+_MIN_ROW_REPLY_BYTES = 20
+
+
+def _reply_size(payload):
+    """Wire size of a reply, encoded exactly like fan_rpc._reply."""
+    return len(json.dumps(payload, default=str, separators=(",", ":")).encode())
+
+
+def _page_int(value, name, minimum):
+    """Optional non-negative page parameter (``offset`` / ``limit``)."""
+    if value is None:
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RpcError(f"{name} must be an integer", "INVALID_ARGUMENT") from exc
+    if isinstance(value, bool) or number < minimum:
+        raise RpcError(f"{name} must be an integer >= {minimum}", "INVALID_ARGUMENT")
+    return number
+
+
 V1_MODE_MAP = {v: k for k, v in LEGACY_MODE_MAP.items()}
 SYSTEM_CURVE_IDS = ("legacy_custom", "cpu_default", "gpu_default")
 
@@ -162,8 +196,8 @@ class LegacyStateView:
     def _set(self, key, value):
         cfg = self._ctl.config
         if key == "mode":
-            if value not in ("manual", "curve", "released"):
-                raise ValueError("unknown mode")
+            if value not in LEGACY_MODES:
+                raise ValueError(f"mode must be one of {', '.join(LEGACY_MODES)}")
             cfg["mode"] = LEGACY_MODE_MAP[value]
         elif key == "profile":
             if value not in PROFILES:
@@ -334,7 +368,7 @@ class FanController:
             "ec_temp1": 0, "ec_temp2": 0, "updated": 0,
         }
         self._missing = 0
-        self._released_for_fault = False
+        self._ec_released = False
         self._closed = False
         self._live_seq = 0
         self._rule_state = {}
@@ -367,6 +401,12 @@ class FanController:
         self._notifications = collections.deque(maxlen=30)
         self._active_notifications = set()
         self._backend_error = None
+        # Last fan list the backend actually reported: a transient EC outage
+        # must not replace a real answer with a guess.
+        self._fans_last_known = None
+        # Consent gate: firmware owns the fans until the user (or an explicit
+        # automation rule/schedule) drives control in this daemon session.
+        self._mode_engaged_by_user = False
         self._apply_mode_to_backend()
 
     # ------------------------------------------------------------------ config
@@ -376,9 +416,11 @@ class FanController:
             doc, warnings, migrated, original_version = load_document(self.config_path)
             return doc, list(warnings), original_version
         except (ValueError, ConfigError) as exc:
-            print(f"warning: config unusable ({exc}); using safe defaults", flush=True)
+            preserved = _preserve_unusable_config(self.config_path)
+            note = f"; original preserved as {preserved.name}" if preserved else ""
+            print(f"warning: config unusable ({exc}); using safe defaults{note}", flush=True)
             doc, warnings = _safe_defaults()
-            return doc, warnings + [f"config fallback: {exc}"], None
+            return doc, warnings + [f"config fallback: {exc}{note}"], None
 
     def _bump_revision(self):
         self.config["revision"] = int(self.config.get("revision", 0)) + 1
@@ -404,7 +446,7 @@ class FanController:
 
     def _apply_mode_to_backend(self):
         try:
-            if self.config["mode"] == "released":
+            if self.config["mode"] == "released" or not self._mode_engaged_by_user:
                 self.backend.release()
             else:
                 self.backend.lock()
@@ -420,6 +462,10 @@ class FanController:
             except Exception as exc:  # noqa: BLE001 - keep running on the current config
                 print(f"warning: reload failed, keeping current config ({exc})", flush=True)
                 self._warnings = (self._warnings + [f"reload failed: {exc}"])[-30:]
+            # A reloaded config must not silently re-engage the EC; the user
+            # (or an automation rule) has to drive control again this session.
+            self._mode_engaged_by_user = False
+            self._apply_history_config()
             self._apply_mode_to_backend()
 
     # ------------------------------------------------------------------ temps
@@ -463,10 +509,18 @@ class FanController:
         return select_control_temp(self.cpu_temp(), self.gpu_temp())
 
     def fans(self):
+        """The fans the backend reports, falling back to the last known good.
+
+        A transient EC outage must not invent a fan list: a hardcoded pair shows
+        phantom fans on a one-fan machine and hides the third fan on a three-fan
+        one, in the UI and in the duties the controller tries to write.
+        """
         try:
             present = list(self.backend.fans())
         except (OSError, FanBackendError):
-            present = [1, 2]
+            present = [1, 2] if self._fans_last_known is None else list(self._fans_last_known)
+        else:
+            self._fans_last_known = present
         return [fan for fan in present if self.fan_limit is None or fan <= self.fan_limit]
 
     # --------------------------------------------------------------- snapshots
@@ -540,6 +594,19 @@ class FanController:
             result["active_rules"] = active_rules
             result["configured_mode"] = self.config["mode"]
             result["configured_profile"] = self.config["profile"]
+            # The consent gate: firmware owns the fans until this session is
+            # engaged, so a saved manual/curve config is reported as configured
+            # while nothing is actually applied. Clients cannot tell the two
+            # apart without these.
+            result["control_engaged"] = bool(self._mode_engaged_by_user)
+            # Not a fault report: the daemon has released the EC (the startup
+            # consent gate, a release rule, or a missing-sensor fault) and will
+            # re-lock before its next write. Clients that need the reason read
+            # consent_pending / policy_source instead.
+            result["ec_released"] = bool(self._ec_released)
+            # The loop's own suppression predicate, so a notice can never claim
+            # firmware control while a rule or schedule is the one driving.
+            result["consent_pending"] = self._consent_pending(config_snap, policy_source)
             result["backend_state"] = getattr(self.backend, "name", "unknown")
             result["backend_error"] = self._backend_error
             result["alerts"] = {"desktop": self.config["notifications"]["enabled"]}
@@ -583,7 +650,7 @@ class FanController:
             "curves.export": self._curves_export,
             "curves.delete": self._curves_delete,
             "curves.load": self._curves_load,
-            "history.export": lambda p: self._history_export(),
+            "history.export": self._history_export,
             "diagnose": lambda p: {"text": self.diagnose_text()},
             # v2 surface
             "capabilities": lambda p: self._capabilities(),
@@ -637,13 +704,78 @@ class FanController:
         with self.lock:
             return list(self.history)
 
-    def _history_export(self):
-        if self.history_store is not None:
-            csv_text = self.history_store.export_csv()
-            if csv_text.count("\n") > 1:
-                return {"csv": csv_text}
-        with self.lock:
-            return {"csv": history_csv(list(self.history))}
+    def _history_export(self, params):
+        """CSV export, paged by control tick.
+
+        A real history is far larger than one RPC reply (the daemon appends a
+        tick every interval, so a week is hundreds of thousands of rows), and
+        ``fan_rpc`` refuses an oversized reply, which used to make Export fail
+        for every history older than a few hours. Callers page with
+        ``offset``/``limit`` and stitch the pages until ``samples`` is 0.
+
+        The page is sized here rather than trusted from the caller: one tick
+        becomes a row per fan and per sensor, so how many ticks fit in a reply
+        depends on the configured fans and pinned sensors. ``samples`` is the
+        number of ticks actually returned — asking for more yields a shorter
+        page, never a refusal — and ``partial`` marks a page that had to be
+        resized, so a caller cannot mistake it for the end of the history.
+        ``degraded`` marks a page served from the in-memory ring after a failed
+        read, which makes an export incomplete rather than merely short.
+
+        An unpaged call still means "the whole document": it is returned as-is
+        and the transport refuses an oversized reply loudly, because a caller
+        that asked for everything has no way to recognise a truncated page.
+        """
+        offset = _page_int(params.get("offset"), "offset", minimum=0)
+        limit = _page_int(params.get("limit"), "limit", minimum=1)
+        if self.history_store is None:
+            with self.lock:
+                rows = list(self.history)[offset:None if limit is None else offset + limit]
+            return {"csv": history_csv(rows), "samples": len(rows), "degraded": False,
+                    "partial": False}
+        page_limit = limit
+        partial = False
+        if limit is None:
+            # An unpaged export means the whole document, so it is refused when
+            # it cannot fit — but measuring the reply would mean building it,
+            # and a week of history is hundreds of megabytes. The document has
+            # one row per tick per fan and per sensor id, and every row is well
+            # over 20 bytes, so the row counts settle it without building.
+            rows = self.history_store.count_rows()
+            if (rows["fans"] + rows["sensors"]) * _MIN_ROW_REPLY_BYTES > MAX_MESSAGE:
+                raise RpcError(reply_too_large_message("history.export"), "INTERNAL")
+        for _ in range(4):
+            csv_text, samples, degraded = self.history_store.export_page(
+                offset=offset, limit=page_limit)
+            result = {"csv": csv_text, "samples": samples, "degraded": degraded,
+                      "partial": partial}
+            if limit is None:
+                return result
+            size = _reply_size({"ok": True, "result": result})
+            if size <= _HISTORY_REPLY_BUDGET or samples <= 1:
+                return result
+            # Every row of a page scales with the tick count, so the next
+            # request is scaled by how far over budget this one was.
+            scaled = int(samples * _HISTORY_REPLY_BUDGET / size * 0.9)
+            page_limit = max(1, min(scaled, samples - 1))
+            partial = True
+        return result
+
+    def _apply_history_config(self):
+        """Keep the store in step with history.persist / history.retention_days.
+
+        Shared by RPC mutations and the SIGHUP reload path, which would
+        otherwise keep writing with the old retention forever.
+        """
+        history_cfg = self.config.get("history") or {}
+        retention = int(history_cfg.get("retention_days", 7))
+        persist = bool(history_cfg.get("persist", True))
+        if self.history_store.persist != persist:
+            self.history_store.close()
+            self.history_store = HistoryStore(
+                self._history_path, retention_days=retention, persist=persist
+            )
+        self.history_store.retention_days = max(1, retention)
 
     def _commit(self, changed=None):
         """Bump the revision, persist, and return the standard mutation reply."""
@@ -656,10 +788,7 @@ class FanController:
         self.config = normalized
         self._disk_version = 2
         self._warnings.extend(warnings)
-        if self.history_store.persist != normalized["history"]["persist"]:
-            self.history_store.close()
-            self.history_store = HistoryStore(self._history_path, **normalized["history"])
-        self.history_store.retention_days = normalized["history"]["retention_days"]
+        self._apply_history_config()
         reply = {"ok": True, "config_revision": normalized["revision"], "config": copy.deepcopy(normalized)}
         if changed is not None:
             reply["changed"] = changed
@@ -678,6 +807,7 @@ class FanController:
             for target in affected:
                 control = self.config["fans"][f"fan{target}"]["control"]
                 control["target"] = pct
+            self._mode_engaged_by_user = True
             self.backend.lock()
             reply = self._commit({"targets": {str(t): pct for t in affected}, "mode": "manual"})
             self.tick_control()
@@ -697,6 +827,7 @@ class FanController:
                 })
                 if not entry.get("points"):
                     entry["points"] = [list(p) for p in PROFILES["custom"]]
+            self._mode_engaged_by_user = True
             self.backend.lock()
             return self._commit({"profile": profile, "mode": "auto"})
 
@@ -727,14 +858,15 @@ class FanController:
 
     def _mode(self, params):
         mode = params.get("mode")
-        if mode not in ("manual", "curve", "released"):
-            raise ValueError("unknown mode")
+        if mode not in LEGACY_MODES:
+            raise ValueError(f"mode must be one of {', '.join(LEGACY_MODES)}")
         with self.lock:
             self._require_revision(params)
             self.config["mode"] = LEGACY_MODE_MAP[mode]
             if mode == "released":
                 self.backend.release()
             else:
+                self._mode_engaged_by_user = True
                 self.backend.lock()
             return self._commit({"mode": mode})
 
@@ -765,6 +897,7 @@ class FanController:
                 }
             self.config["profile"] = "custom"
             self.config["mode"] = "auto"
+            self._mode_engaged_by_user = True
             self.backend.lock()
             return self._commit({"profile": "custom", "which": which})
 
@@ -945,6 +1078,7 @@ class FanController:
             }
             self.config["profile"] = "custom"
             self.config["mode"] = "auto"
+            self._mode_engaged_by_user = True
             self.backend.lock()
             return self._commit({"loaded": name})
 
@@ -960,6 +1094,10 @@ class FanController:
             ],
             "backend": getattr(self.backend, "name", "unknown"),
             "fan_count": len(self.fans()),
+            # The floor manual mode applies. Clients clamp their manual input
+            # against this instead of hardcoding it, so the UI cannot promise a
+            # duty the pipeline will not use.
+            "manual_min_duty": MANUAL_MIN_DUTY,
             "demo": self.demo,
         }
 
@@ -1015,8 +1153,12 @@ class FanController:
             fan = self.config["fans"][fan_id]
             if "name" in params:
                 name = str(params["name"]).strip()
-                if name:
-                    fan["name"] = name[:64]
+                if not name:
+                    # A client that sends only whitespace must be told so: the
+                    # name would otherwise be dropped while the write reports
+                    # success, and the UI would toast "saved" for no change.
+                    raise RpcError("name must be a non-empty string", "INVALID_ARGUMENT")
+                fan["name"] = name[:64]
             if "enabled" in params:
                 fan["enabled"] = bool(params["enabled"])
             if "min_duty" in params or "max_duty" in params:
@@ -1057,6 +1199,9 @@ class FanController:
                         raise RpcError("manual target must be 0-100", "INVALID_ARGUMENT")
                     new_control["target"] = int(target)
                 fan["control"] = new_control
+                # Reconfiguring a fan's control is an explicit intent to drive
+                # the EC; it counts as consent for this daemon session.
+                self._mode_engaged_by_user = True
             return self._commit({"fan": self._fan_record(int(fan_id[-1]))})
 
     def _fans_test(self, params):
@@ -1083,6 +1228,8 @@ class FanController:
             if current is None:
                 current = int(self._readback.get(fan_id, 0) or 0)
             duty = max(0, min(SAFE_MAX_DUTY, current + delta))
+            # A fan test intentionally drives the EC; it counts as consent.
+            self._mode_engaged_by_user = True
             self._overrides[fan_id] = {"duty": duty, "expires": time.time() + duration_ms / 1000}
             return {
                 "ok": True,
@@ -1328,13 +1475,28 @@ class FanController:
         except (TypeError, ValueError, OverflowError) as exc:
             raise RpcError("max_points must be an integer", "INVALID_ARGUMENT") from exc
         since, until = self._history_range(params)
-        return self.history_store.query(
-            since=since,
-            until=until,
-            sensors=sensors,
-            fans=fans,
-            max_points=max_points,
-        )
+        limit = max_points
+        for _ in range(4):
+            result = self.history_store.query(
+                since=since,
+                until=until,
+                sensors=sensors,
+                fans=fans,
+                max_points=limit,
+            )
+            size = _reply_size({"ok": True, "result": result})
+            # max_points caps each series, so the shrink must be computed from
+            # the longest series: using the total would cancel out the current
+            # limit and hand back the same size every pass.
+            longest = max((len(v) for v in result.values() if isinstance(v, list) and v),
+                          default=0)
+            if size <= _HISTORY_REPLY_BUDGET or longest <= _HISTORY_MIN_POINTS:
+                return result
+            # Scale the next request by how far over budget this one was; a
+            # strictly smaller limit keeps the loop convergent.
+            scaled = int(longest * _HISTORY_REPLY_BUDGET / size * 0.9)
+            limit = max(_HISTORY_MIN_POINTS, min(scaled, longest - 1))
+        return result
 
     def _history_stats(self, params):
         since, until = self._history_range(params)
@@ -1390,7 +1552,7 @@ class FanController:
                         if entry["expires"] > time.time()
                     },
                     "missing_temp_ticks": self._missing,
-                    "released_for_fault": self._released_for_fault,
+                    "ec_released": self._ec_released,
                 },
                 "history": self.history_store.status(),
                 "warnings": list(engine["warnings"]) if engine else [],
@@ -1418,9 +1580,40 @@ class FanController:
             }
             with self.lock:
                 self._readback = snap
+                self._merge_ec_sensor_records(snap)
         except (OSError, FanBackendError) as exc:
             print(f"EC read failed: {exc}", flush=True)
             self._backend_error = str(exc)
+            with self.lock:
+                # The EC temperatures are stale now, not zero: drop their values
+                # instead of reporting the last reading as if it were current.
+                self._merge_ec_sensor_records({})
+
+    def _consent_pending(self, config, policy_source):
+        """True while the configured mode is suppressed for want of consent.
+
+        This is the predicate the control loop itself uses to decide whether to
+        skip writes, and clients report it verbatim: a banner computed from
+        separate fields would disagree with the loop the moment a rule or
+        schedule starts driving the fans (policy_source then names that rule,
+        not "configured", and firmware is no longer the one in charge).
+        """
+        return (
+            not self._mode_engaged_by_user
+            and config["mode"] != "released"
+            and policy_source == "configured"
+        )
+
+    def _merge_ec_sensor_records(self, readback):
+        """Keep the EC's temperature registers in the sensor list.
+
+        tick_sensors rebuilds the list from the scan each tick, so the EC
+        records have to be re-added here, where their values are fresh.
+        """
+        values = [readback.get("ec_temp1"), readback.get("ec_temp2")]
+        records = [r for r in self._sensor_records if r.get("source") != "ec"]
+        records.extend(ec_sensor_records(values))
+        self._sensor_records = records
 
     def tick_history(self):
         with self.lock:
@@ -1518,6 +1711,24 @@ class FanController:
             "startup": startup,
         }
         result = evaluate_pipeline(config, context, runtime)
+        with self.lock:
+            consent_pending = self._consent_pending(config, result["policy_source"])
+            already_released = self._ec_released
+        if consent_pending:
+            # Firmware owns the fans until the user engages control; suppress
+            # configured duties so a saved manual/auto config cannot re-engage
+            # the EC on daemon start. Automation rules and schedules
+            # (policy_source rule:/schedule:) are stored user intent and still
+            # take over.
+            result["duties"] = {}
+            result["writes"] = {}
+            if not already_released:
+                try:
+                    self.backend.release()
+                except (OSError, FanBackendError) as exc:
+                    print(f"EC release failed: {exc}", flush=True)
+                with self.lock:
+                    self._ec_released = True
         result["failed_writes"] = {}
         for warning in result["warnings"]:
             print(f"policy: {warning}", flush=True)
@@ -1531,7 +1742,7 @@ class FanController:
                 self._rule_state = result["rule_runtime"]
                 self._last_engine = result
                 self._startup_tick = False
-                self._released_for_fault = True
+                self._ec_released = True
                 self._record_decisions_locked(result)
             return TickResult(result)
 
@@ -1542,14 +1753,14 @@ class FanController:
 
         if result["duties"]:
             with self.lock:
-                released = self._released_for_fault
+                released = self._ec_released
             if released:
                 try:
                     self.backend.lock()
                 except (OSError, FanBackendError) as exc:
                     print(f"EC lock failed: {exc}", flush=True)
                 with self.lock:
-                    self._released_for_fault = False
+                    self._ec_released = False
             for fan, duty in result["writes"].items():
                 try:
                     self.backend.write_duty(fan, duty)
@@ -1579,6 +1790,15 @@ class FanController:
                     self._notifications.append({**notification, "seq": self._notification_seq})
             self._active_notifications = active_notifications
             self._record_decisions_locked(result)
+        # Successful control pass: feed the backend watchdog. A pass that
+        # raises never reaches this line, so only sustained controller
+        # silence (not a transient glitch) lets the backend release.
+        watchdog_check = getattr(self.backend, "_watchdog_check", None)
+        if callable(watchdog_check):
+            try:
+                watchdog_check()
+            except (OSError, FanBackendError):
+                pass
         return TickResult(result)
 
     def _record_decisions(self, result):
@@ -1634,6 +1854,25 @@ def _safe_defaults():
 
     doc, warnings = normalize_config(default_config_v2())
     return doc, warnings
+
+
+def _preserve_unusable_config(path):
+    """Keep the last copy of a config document the daemon could not load.
+
+    The in-memory fallback is safe defaults and the next mutation rewrites the
+    file, so without this copy one structural mistake (a duplicate rule id, a
+    non-object ``fans``) would silently discard every rule, curve, and schedule
+    the file still held.
+    """
+    path = pathlib.Path(path)
+    backup = path.with_name(path.stem + ".invalid.backup.json")
+    try:
+        if path.exists() and not backup.exists():
+            backup.write_bytes(path.read_bytes())
+        return backup if backup.exists() else None
+    except OSError as exc:
+        print(f"warning: could not preserve {path}: {exc}", flush=True)
+        return None
 
 
 def _test_trigger(rule, context, now):

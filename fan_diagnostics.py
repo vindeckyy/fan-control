@@ -4,11 +4,26 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import pathlib
 import platform
 import subprocess
 import sys
+
+
+def diagnostic_export(rpc):
+    """A ``diagnostics.snapshot`` payload as shareable text.
+
+    Both desktop shells fetch this when the user exports diagnostics or copies
+    them to the clipboard, so machine-specific paths and live sensor values are
+    removed: the text is meant to travel into a bug report.
+    """
+    data = rpc.handle("diagnostics.snapshot", {})
+    (data.get("daemon") or {}).pop("config_path", None)
+    (data.get("history") or {}).pop("path", None)
+    data.pop("sensors", None)
+    return json.dumps(data, indent=2, default=str)
 
 
 def find_cpu_sensor():
@@ -62,6 +77,37 @@ def diagnose(config_path):
         except Exception:
             wmi_ok = False
         p(f"  backend wmi (clevo/tongfang): {'available' if wmi_ok else 'no'}")
+
+        if wmi_ok:
+            try:
+                transport = fan_backend._WmiEcTransport()
+                ec_id = transport.read_barebone_id()
+                from fan_ec_maps import EC_MAPS
+                ec_map = EC_MAPS.get(ec_id) if ec_id is not None else None
+            except Exception as exc:  # noqa: BLE001 - the reason goes in the report
+                ec_id, ec_map = None, None
+                ec_id_failed = True
+                ec_id_error = exc
+            else:
+                ec_id_failed = False
+            if ec_map is not None:
+                p(f"  ec-id    barebone: 0x{ec_id:02X} ({ec_map.chassis_name})")
+            elif ec_id_failed:
+                # The transport's own message is the actionable part (missing
+                # pythonnet, WMI interface unavailable); elevation is only one
+                # of the possible causes, so keep the hint for that case only.
+                detail = str(ec_id_error) or type(ec_id_error).__name__
+                if isinstance(ec_id_error, PermissionError):
+                    detail += " (needs Administrator for EC access)"
+                p(f"  ec-id    barebone: unknown ({detail})")
+            else:
+                id_text = f"0x{ec_id:02X}" if ec_id is not None else "unreadable"
+                p(f"  ec-id    barebone: {id_text} (UNKNOWN — EC writes refused; add your model to fan_ec_maps.EC_MAPS)")
+            if ec_map is not None:
+                rpm_fmt = ", ".join(f"{k}: 0x{v:04X}" for k, v in sorted(ec_map.fan_rpm.items()))
+                pwm_fmt = ", ".join(f"{k}: 0x{v:04X}" for k, v in sorted(ec_map.pwm_write.items()))
+                p(f"  ec-map   cpu=0x{ec_map.cpu_temp:04X} gpu=0x{ec_map.gpu_temp:04X} "
+                  f"rpm={{{rpm_fmt}}} pwm={{{pwm_fmt}}} max={ec_map.pwm_max}")
 
         try:
             import fan_policy

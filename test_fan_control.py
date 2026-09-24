@@ -1,6 +1,8 @@
 import argparse
+import errno
 import importlib.util
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -27,13 +29,33 @@ def load(name, filename):
     return module
 
 
+# The controller's default data directory is the machine's real one, and a
+# `demo=False` controller opens (and flushes) its history database: tests must
+# never write there, so pin the documented override to a temp dir for the run.
+_TEST_DATA_DIR = tempfile.TemporaryDirectory(prefix="fan-control-test-data-")
+os.environ.setdefault("FAN_CONTROL_DATA_DIR", _TEST_DATA_DIR.name)
+
+
 def connect_raw_socket(path):
-    """Open a raw protocol connection whether the server uses AF_UNIX or TCP."""
+    """Open a raw protocol connection over whatever transport the server
+    uses: AF_UNIX, TCP (port marker), or a Windows named pipe."""
+    marker = ""
+    path_file = pathlib.Path(path)
+    if path_file.is_file():
+        marker = path_file.read_text().strip()
+    endpoint = rpc._pipe_endpoint(marker)
+    if endpoint:
+        # Use the endpoint the server published, never the bare default:
+        # relying on the default made these tests answerable by whatever else
+        # holds the machine-wide name, and they only assert payload["ok"] is
+        # False, which any fan-control server's own oversized-frame and
+        # malformed-frame replies satisfy.
+        return rpc._win_pipe_connect(endpoint)
     if hasattr(socket, "AF_UNIX"):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(str(path))
         return sock
-    port = int(pathlib.Path(path).read_text().strip())
+    port = int(marker)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.connect(("127.0.0.1", port))
     return sock
@@ -45,6 +67,42 @@ controller = load("fan_controller", "fan_controller.py")
 daemon = load("fan_daemon", "fan-daemon.py")
 backend = load("fan_backend", "fan_backend.py")
 rpc = load("fan_rpc", "fan_rpc.py")
+
+def setUpModule():
+    """Isolate this module's RPC transport from the machine's live daemon.
+
+    Servers and clients default to the machine-wide pipe name the real daemon
+    binds (`fan_rpc.PIPE_NAME`), so an in-process test server can fail to claim
+    it or a test client can silently reach the live daemon. The module object is
+    shared, so the patch is applied and restored around this module's tests
+    rather than left in place for other test modules.
+    """
+    global _ORIGINAL_PIPE_NAME
+    _ORIGINAL_PIPE_NAME = rpc.PIPE_NAME
+    rpc.PIPE_NAME = rf"\\.\pipe\fan-control-test-{os.getpid()}-{__name__}"
+
+
+def tearDownModule():
+    rpc.PIPE_NAME = _ORIGINAL_PIPE_NAME
+
+
+_pipe_sequence = itertools.count(1)
+
+
+def pipe_name_for(test_case):
+    """A pipe name unique to one server.
+
+    Reusing a name races the previous server's accept thread: its instance can
+    still hold the name when the next server calls CreateNamedPipeW, which then
+    fails with ERROR_ACCESS_DENIED and silently falls back to loopback TCP -- so
+    the transport the Windows product ships would go untested while the test
+    still passed. A test that starts two servers needs two names.
+    """
+    return (rf"\\.\pipe\fan-control-test-{os.getpid()}-"
+            f"{test_case._testMethodName}-{next(_pipe_sequence)}")
+
+
+alerts = load("fan_alerts", "fan_alerts.py")
 
 has_gi = importlib.util.find_spec("gi") is not None
 
@@ -288,7 +346,7 @@ class PolicySafetyTests(unittest.TestCase):
             self.assertIsNone(loaded["gpu_sensor"])
             self.assertEqual(loaded["theme"], "dark")
             self.assertEqual(loaded["alerts"], {"desktop": False})
-            self.assertEqual(loaded["mode"], "manual")
+            self.assertEqual(loaded["mode"], "released")
             self.assertGreaterEqual(len(loaded["curve"]), 2)
 
     def test_config_persists_named_and_independent_curves(self):
@@ -328,6 +386,67 @@ class RuntimeLockTests(unittest.TestCase):
             first.release()
             self.assertTrue(second.acquire())
             second.release()
+
+
+class RuntimePathPolicyTests(unittest.TestCase):
+    """Who may choose the paths a process reads and writes."""
+
+    def test_root_does_not_take_paths_from_its_caller(self):
+        """pkexec and sudo pass the caller's arguments (and strip the
+        environment, apart from the $DISPLAY/$XAUTHORITY an allow_gui action
+        retains), and a cached authorization lets any of that user's processes
+        repeat the call: root must not let those flags decide where it reads
+        and writes (the config is saved, the runtime directory is
+        created and locked, the device is opened)."""
+        args = argparse.Namespace(
+            config="/tmp/planted.json", runtime_dir="/tmp/planted", device="/dev/planted")
+        with mock.patch.object(os, "geteuid", create=True, return_value=0):
+            self.assertEqual(
+                runtime.caller_chosen_paths(args, "/etc/fan-control.json"),
+                ["--config", "--runtime-dir", "--device"],
+            )
+        with mock.patch.object(os, "geteuid", create=True, return_value=1000):
+            self.assertEqual(runtime.caller_chosen_paths(args, "/etc/fan-control.json"), [])
+
+    def test_root_keeps_the_arguments_it_needs(self):
+        """The refusal must not block an ordinary root run: defaults are not
+        caller choices, and --demo is a mode rather than a path."""
+        args = argparse.Namespace(
+            config="/etc/fan-control.json", runtime_dir=None, device=None, demo=True)
+        with mock.patch.object(os, "geteuid", create=True, return_value=0):
+            self.assertEqual(runtime.caller_chosen_paths(args, "/etc/fan-control.json"), [])
+
+    def test_demo_runtime_is_per_user(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"FAN_CONTROL_DEMO_RUNTIME": ""}), \
+                mock.patch.object(runtime.tempfile, "gettempdir", return_value=tmp), \
+                mock.patch.object(os, "getuid", create=True, return_value=4242):
+            self.assertEqual(runtime._new_demo_runtime(), pathlib.Path(tmp) / "fan-control-4242")
+
+    def test_demo_runtime_is_private_for_root(self):
+        """Root's demo state must not sit at a name another user can create
+        first, so it gets a fresh directory only root can write to."""
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"FAN_CONTROL_DEMO_RUNTIME": ""}), \
+                mock.patch.object(runtime.tempfile, "gettempdir", return_value=tmp), \
+                mock.patch.object(os, "geteuid", create=True, return_value=0):
+            first = runtime._new_demo_runtime()
+            second = runtime._new_demo_runtime()
+            self.assertTrue(first.is_dir())
+            self.assertEqual(first.parent, pathlib.Path(tmp))
+            self.assertNotEqual(first, second)
+            if sys.platform != "win32":
+                # mkdtemp's mode is POSIX-only; Windows ignores it.
+                self.assertEqual(first.stat().st_mode & 0o777, 0o700)
+
+    def test_demo_runtime_is_resolved_once_per_process(self):
+        """The window and the launcher must agree on one directory: resolving
+        twice would put the controller and the demo config in different ones."""
+        with mock.patch.object(runtime, "_demo_runtime", None), \
+                mock.patch.object(runtime, "_new_demo_runtime",
+                                  side_effect=lambda: pathlib.Path("/demo")):
+            self.assertEqual(runtime.demo_runtime(), pathlib.Path("/demo"))
+            self.assertIs(runtime.demo_runtime(), runtime.demo_runtime())
 
 
 class ControllerIpcTests(unittest.TestCase):
@@ -460,6 +579,53 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(probe._pct_to_raw(0), 0)
         self.assertEqual(probe._raw_to_pct(255), 100)
         self.assertEqual(probe._raw_to_pct(0), 0)
+
+    def _fake_sysfs(self, tmp):
+        """A fake /sys/bus/wmi tree with the device bound to uniwill-wmi."""
+        dev = backend.TuxedoIoBackend.UNIWILL_WMI_DEVICE
+        root = pathlib.Path(tmp)
+        old = root / "bus/wmi/drivers/uniwill-wmi"
+        old.mkdir(parents=True)
+        (old / dev).touch()
+        return root, dev, old
+
+    def test_wmi_rebind_skips_unbind_when_target_driver_is_absent(self):
+        # Regression: unbinding with no driver to bind to left the OEM WMI
+        # device driverless for the rest of the boot, disabling the fan and
+        # keyboard functions the stock uniwill-wmi binding was serving.
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _dev, old = self._fake_sysfs(tmp)
+            backend.TuxedoIoBackend._ensure_uniwill_wmi_bound(root)
+            self.assertFalse((old / "unbind").exists())
+
+    def test_wmi_rebind_moves_the_device_when_the_driver_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, dev, old = self._fake_sysfs(tmp)
+            new = root / "bus/wmi/drivers/uniwill_wmi"
+            new.mkdir()
+            backend.TuxedoIoBackend._ensure_uniwill_wmi_bound(root)
+            self.assertEqual((old / "unbind").read_text(), dev)
+            self.assertEqual((new / "bind").read_text(), dev)
+
+    def test_wmi_rebind_restores_the_old_binding_when_bind_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, dev, old = self._fake_sysfs(tmp)
+            new = root / "bus/wmi/drivers/uniwill_wmi"
+            new.mkdir()
+            (new / "bind").mkdir()  # writing to a directory always fails
+            backend.TuxedoIoBackend._ensure_uniwill_wmi_bound(root)
+            self.assertEqual((old / "unbind").read_text(), dev)
+            self.assertEqual((old / "bind").read_text(), dev)
+
+    def test_wmi_rebind_is_a_noop_when_already_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, dev, old = self._fake_sysfs(tmp)
+            new = root / "bus/wmi/drivers/uniwill_wmi"
+            new.mkdir()
+            (new / dev).touch()
+            backend.TuxedoIoBackend._ensure_uniwill_wmi_bound(root)
+            self.assertFalse((old / "unbind").exists())
+            self.assertFalse((new / "bind").exists())
 
     def test_tuxedo_clevo_reads_and_writes(self):
         class _Probe(backend.TuxedoIoBackend):
@@ -751,6 +917,34 @@ class CtlTests(unittest.TestCase):
         res = self.ctl.run_command(["set", "1", "50", "--runtime-dir", str(self.runtime_dir), "--json"])
         self.assertEqual(json.loads(res.stdout)["pct"], 50)
 
+    def test_status_reports_the_consent_gate(self):
+        """`mode manual` used to read as "manual control is active" even while
+        firmware still owned the fans: a fresh daemon session never applies a
+        saved mode on its own."""
+        # A fresh daemon's default mode is "released", where firmware control is
+        # the configured intent: nothing is being suppressed, so no hint.
+        res = self.ctl.run_command(["status", "--runtime-dir", str(self.runtime_dir)])
+        self.assertNotIn("firmware owns the fans", res.stdout)
+
+        # Save a manual mode *without* engaging it, the state a restart leaves.
+        self.controller.config["mode"] = "manual"
+        res = self.ctl.run_command(["status", "--runtime-dir", str(self.runtime_dir)])
+        self.assertIn("firmware owns the fans", res.stdout)
+        data = json.loads(
+            self.ctl.run_command(["status", "--runtime-dir", str(self.runtime_dir), "--json"]).stdout
+        )
+        self.assertTrue(data["consent_pending"])
+        self.assertFalse(data["control_engaged"])
+
+        self.ctl.run_command(["mode", "manual", "--runtime-dir", str(self.runtime_dir), "--json"])
+        res = self.ctl.run_command(["status", "--runtime-dir", str(self.runtime_dir)])
+        self.assertNotIn("firmware owns the fans", res.stdout)
+        data = json.loads(
+            self.ctl.run_command(["status", "--runtime-dir", str(self.runtime_dir), "--json"]).stdout
+        )
+        self.assertTrue(data["control_engaged"])
+        self.assertFalse(data["consent_pending"])
+
     def test_profile_cycle_command(self):
         res = self.ctl.run_command(["profile", "cycle", "--runtime-dir", str(self.runtime_dir), "--json"])
         self.assertEqual(json.loads(res.stdout)["profile"], "performance")
@@ -760,6 +954,54 @@ class CtlTests(unittest.TestCase):
         self.assertEqual(json.loads(res.stdout)["profile"], "performance")
         with self.assertRaises(SystemExit):
             self.ctl.run_command(["profile", "cycle", "bogus", "--runtime-dir", str(self.runtime_dir)])
+
+    def test_pipe_name_flag_reaches_a_second_daemon(self):
+        """Two daemons on one machine, one runtime directory each. The control
+        file publishes the pipe endpoint, so a client given only the runtime
+        directory reaches the daemon that owns it; without that, Windows dials
+        the machine-wide default and can be answered by the other daemon. A
+        daemon from before endpoint discovery published the bare "pipe", and
+        then the name still has to be supplied."""
+        other_run = pathlib.Path(self.tmp.name) / "run-other"
+        other_run.mkdir()
+        other_config = pathlib.Path(self.tmp.name) / "fan-control-other.json"
+        policy.save_config(other_config, {
+            "profile": "silent",
+            "max_duty": 100,
+            "named_curves": {"other-only": [[0, 0], [90, 90]]},
+        })
+        other_controller = controller.FanController(
+            backend=backend.DemoBackend(),
+            config_path=other_config,
+            runtime_dir=other_run,
+            demo=True,
+        )
+        self.addCleanup(other_controller.close)
+        pipe = rf"\\.\pipe\fan-control-test-{os.getpid()}-other"
+        server = rpc.RpcServer(other_controller, other_run / rpc.SOCKET_NAME, pipe_name=pipe)
+        server.start()
+        self.addCleanup(server.close)
+
+        # The runtime directory alone is enough: the marker publishes the pipe.
+        res = self.ctl.run_command(["status", "--runtime-dir", str(other_run), "--json"])
+        self.assertEqual(json.loads(res.stdout)["profile"], "silent")
+
+        # A pre-discovery daemon published the bare "pipe": the name must then
+        # be supplied, or Windows reaches the default pipe (the first daemon).
+        # On POSIX the control file *is* the live socket (writing it raises
+        # ENXIO) and --pipe-name is inert, so this only applies to the pipe.
+        if sys.platform == "win32" and not rpc._USE_AF_UNIX:
+            (other_run / rpc.SOCKET_NAME).write_text("pipe")
+            res = self.ctl.run_command(["status", "--runtime-dir", str(other_run), "--json"])
+            self.assertEqual(json.loads(res.stdout)["profile"], "balanced")
+            res = self.ctl.run_command(
+                ["status", "--runtime-dir", str(other_run), "--pipe-name", pipe, "--json"])
+            self.assertEqual(json.loads(res.stdout)["profile"], "silent")
+
+        # The v2 commands build their own client; prove that path routes too.
+        res = self.ctl.run_command(
+            ["curves", "list", "--runtime-dir", str(other_run), "--pipe-name", pipe, "--json"])
+        self.assertIn("other-only", res.stdout)
 
     def test_cap_and_config_and_curves(self):
         # cap command
@@ -819,6 +1061,10 @@ class DaemonTests(unittest.TestCase):
                     "0.05",
                     "--runtime-dir",
                     tmp,
+                    # Never claim the machine-wide name: this test runs the real
+                    # daemon, and the installed one may own the production pipe.
+                    "--pipe-name",
+                    pipe_name_for(self),
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -854,7 +1100,7 @@ class RpcTests(unittest.TestCase):
             runtime_dir=base,
             demo=True,
         )
-        self.server = rpc.RpcServer(self.ctl, self.socket_path)
+        self.server = rpc.RpcServer(self.ctl, self.socket_path, pipe_name=pipe_name_for(self))
         self.server.start()
         self.client = rpc.RpcClient(self.socket_path)
         self.client.connect()
@@ -864,6 +1110,17 @@ class RpcTests(unittest.TestCase):
         self.server.close()
         self.ctl.close()
         self.tmp.cleanup()
+
+    def test_default_pipe_name_never_targets_the_live_daemon(self):
+        """A server built without a pipe name must not target the machine-wide
+        endpoint the installed daemon binds. setUpModule namespaces PIPE_NAME
+        per test process; the failure mode this guards is silent - a suite that
+        lost the namespace would claim the production pipe, and the "pipe"
+        fallback sub-case would then be answered by whatever holds it."""
+        if sys.platform != "win32":
+            self.skipTest("named pipes are Windows-only")
+        default = rpc.RpcServer(self.ctl, "unused.sock")._pipe_name
+        self.assertNotEqual(default, r"\\.\pipe\fan-control-rpc")
 
     def test_snapshot_and_live_over_socket(self):
         snap = self.client.call("snapshot")
@@ -900,7 +1157,8 @@ class RpcTests(unittest.TestCase):
             sock.close()
 
     def test_second_server_fails_while_first_alive(self):
-        second = rpc.RpcServer(self.ctl, self.socket_path)
+        # Same pipe name on purpose: the point is that the second bind is refused.
+        second = rpc.RpcServer(self.ctl, self.socket_path, pipe_name=self.server._pipe_name)
         with self.assertRaises(OSError):
             second.start()
 
@@ -1004,12 +1262,13 @@ class ControllerExtendedTests(unittest.TestCase):
         reply = self.ctl.handle("profile.cycle", {"profiles": ["silent", "performance"]})
         self.assertEqual(reply["changed"]["profile"], "silent")
         for bad in (["bogus"], [], "silent", [None]):
-            with self.assertRaises(Exception):
+            with self.assertRaises(controller.RpcError):
                 self.ctl.handle("profile.cycle", {"profiles": bad})
         self.assertEqual(self.ctl.state["profile"], "silent")
 
     def test_tick_control_mutation_and_fault_recovery(self):
-        self.ctl.state["mode"] = "curve"
+        # Engage control like a user would (mode handler sets consent).
+        self.ctl.handle("mode", {"mode": "curve"})
         self.ctl.tick_sensors()
         self.ctl.tick_readback()
         decision = self.ctl.tick_control()
@@ -1024,7 +1283,7 @@ class ControllerExtendedTests(unittest.TestCase):
         try:
             decision = self.ctl.tick_control()
             self.assertEqual(decision.action, "release")
-            self.assertTrue(self.ctl._released_for_fault)
+            self.assertTrue(self.ctl._ec_released)
         finally:
             with self.ctl.lock:
                 self.ctl._sensor_records = saved_records
@@ -1032,7 +1291,7 @@ class ControllerExtendedTests(unittest.TestCase):
         # Recover with valid temperature
         self.ctl._missing = 0
         decision = self.ctl.tick_control()
-        self.assertFalse(self.ctl._released_for_fault)
+        self.assertFalse(self.ctl._ec_released)
 
 
 class RpcEdgeTests(unittest.TestCase):
@@ -1041,7 +1300,7 @@ class RpcEdgeTests(unittest.TestCase):
         self.base = pathlib.Path(self.tmp.name)
         self.sock_path = self.base / rpc.SOCKET_NAME
         self.ctl = controller.FanController(backend.DemoBackend(), self.base / "cfg.json", self.base, demo=True)
-        self.server = rpc.RpcServer(self.ctl, self.sock_path)
+        self.server = rpc.RpcServer(self.ctl, self.sock_path, pipe_name=pipe_name_for(self))
         self.server.start()
         self.client = rpc.RpcClient(self.sock_path)
         self.client.connect()
@@ -1064,18 +1323,128 @@ class RpcEdgeTests(unittest.TestCase):
         with mock.patch("grp.getgrnam", side_effect=KeyError("no group")):
             rpc._give_group_access("/tmp")
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Unix socket transport is POSIX-only")
+    def test_control_socket_is_group_restricted(self):
+        # README and SECURITY.md promise 0660 root:fan-control; a world
+        # read/write socket would let any local user drive the fans.
+        mode = os.stat(self.sock_path).st_mode & 0o777
+        self.assertEqual(mode, 0o660, oct(mode))
+
+    def test_accept_loop_survives_a_transient_connection_error(self):
+        # A client that aborts mid-handshake makes accept() raise
+        # ConnectionResetError; treating that as fatal would silently stop the
+        # daemon serving RPC until it is restarted.
+        attempts = []
+
+        class FlakyListener:
+            def accept(self):
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise ConnectionResetError(errno.ECONNRESET, "reset by peer")
+                stub._closed.set()
+                raise TimeoutError("done")
+
+            def close(self):
+                pass
+
+        stub = rpc.RpcServer(mock.MagicMock(), self.base / "unused.sock")
+        stub._setup = lambda: FlakyListener()
+        stub.serve_forever()
+        self.assertEqual(len(attempts), 2, "accept loop ended on a transient error")
+
     def test_client_error_types(self):
         missing_client = rpc.RpcClient(self.base / "nonexistent.sock")
         with self.assertRaises(ConnectionError) as ctx:
             missing_client.connect()
         self.assertIn("fan-daemon is not running", str(ctx.exception))
 
-        with mock.patch("socket.socket.connect", side_effect=PermissionError("permission denied")):
-            perm_client = rpc.RpcClient(self.sock_path)
-            with self.assertRaises(PermissionError) as ctx:
-                perm_client.connect()
+        marker = pathlib.Path(self.sock_path).read_text().strip()
+        if rpc._pipe_endpoint(marker):
+            # Named-pipe transport: the CreateFileW error mapping lives in
+            # _pipe_open_error_message (pure, no global DLL state). Assert
+            # the mapping for access denied, then the client propagation
+            # through the narrow transport seam.
+            self.assertIn(
+                "run as Administrator",
+                rpc._pipe_open_error_message(rpc._WIN32_ACCESS_DENIED),
+            )
+            # The not-running hint must name the mechanism Windows actually has
+            # (the installer registers a scheduled task, not a service): the
+            # old "net start fan-daemon" advice could only ever fail there.
+            self.assertIn(
+                "FanControlDaemon",
+                rpc._pipe_open_error_message(rpc._WIN32_FILE_NOT_FOUND),
+            )
+            with mock.patch.object(rpc, "_win_pipe_connect", side_effect=ConnectionError(
+                    rpc._pipe_open_error_message(rpc._WIN32_ACCESS_DENIED))):
+                perm_client = rpc.RpcClient(self.sock_path)
+                with self.assertRaises(ConnectionError) as ctx:
+                    perm_client.connect()
+            expected = "run as Administrator"
+        else:
+            with mock.patch("socket.socket.connect", side_effect=PermissionError("permission denied")):
+                perm_client = rpc.RpcClient(self.sock_path)
+                with self.assertRaises(PermissionError) as ctx:
+                    perm_client.connect()
             expected = "run as Administrator" if sys.platform == "win32" else "fan-control group"
-            self.assertIn(expected, str(ctx.exception))
+        self.assertIn(expected, str(ctx.exception))
+
+    def _patched_pipe_open(self, returns, errors):
+        """Run _win_open_pipe against a scripted CreateFileW.
+
+        Only the transport seam is faked: _win_kernel32 (client-side, idle in
+        this test) and the ctypes error accessor. rpc.time is swapped wholesale
+        so the real module is never patched.
+        """
+        fake_kernel32 = mock.MagicMock()
+        fake_kernel32.CreateFileW.side_effect = returns
+        fake_time = mock.MagicMock()
+        fake_time.monotonic = time.monotonic
+        with mock.patch.object(rpc, "_win_kernel32", return_value=fake_kernel32), \
+             mock.patch.object(rpc, "ctypes", mock.MagicMock(
+                 get_last_error=mock.MagicMock(side_effect=errors))), \
+             mock.patch.object(rpc, "time", fake_time):
+            result = rpc._win_open_pipe(r"\\.\pipe\fan-control-test-retry")
+        return result, fake_kernel32, fake_time
+
+    def test_pipe_open_retries_until_the_server_rearms(self):
+        """A server only creates its next instance after handing one out, so a
+        reconnect can land where the name is briefly bound by nobody. That must
+        be retried, not reported as a stopped daemon."""
+        # Both transients, then the last one repeats: the retry count is what
+        # this test asserts, so the error script must not be what limits it.
+        codes = itertools.chain(
+            [rpc._WIN32_FILE_NOT_FOUND, rpc._WIN32_PIPE_BUSY],
+            itertools.repeat(rpc._WIN32_PIPE_BUSY),
+        )
+        result, fake, fake_time = self._patched_pipe_open([0, 0, 4321], lambda *_: next(codes))
+        self.assertEqual(result, (4321, None))
+        self.assertEqual(fake.CreateFileW.call_count, 3)
+        self.assertEqual(fake_time.sleep.call_count, 2)
+
+    def test_pipe_open_gives_up_on_a_persistent_transient(self):
+        """The retry is bounded: a genuinely absent daemon still fails fast
+        instead of spinning."""
+        # One entry more than the retry budget: an unbounded retry exhausts the
+        # list and errors out here instead of looping forever on a mocked sleep.
+        # The real API reports failure as INVALID_HANDLE_VALUE (-1), not 0, so
+        # script that value: it exercises the `handle != INVALID_HANDLE_VALUE`
+        # half of the check, which a regression to `if handle:` would bypass.
+        result, fake, fake_time = self._patched_pipe_open(
+            [rpc._WIN32_INVALID_HANDLE_VALUE] * (rpc._WIN_PIPE_OPEN_RETRIES + 1),
+            lambda *_: rpc._WIN32_FILE_NOT_FOUND)
+        self.assertEqual(result, (None, rpc._WIN32_FILE_NOT_FOUND))
+        self.assertEqual(fake.CreateFileW.call_count, rpc._WIN_PIPE_OPEN_RETRIES)
+        self.assertEqual(fake_time.sleep.call_count, rpc._WIN_PIPE_OPEN_RETRIES - 1)
+
+    def test_pipe_open_does_not_retry_a_permanent_error(self):
+        """Access denied is not a transient: retrying cannot help and would
+        only delay the actionable hint."""
+        result, fake, fake_time = self._patched_pipe_open(
+            [0], lambda *_: rpc._WIN32_ACCESS_DENIED)
+        self.assertEqual(result, (None, rpc._WIN32_ACCESS_DENIED))
+        self.assertEqual(fake.CreateFileW.call_count, 1)
+        self.assertFalse(fake_time.sleep.called)
 
     def test_client_context_manager(self):
         with rpc.RpcClient(self.sock_path) as c:
@@ -1085,7 +1454,7 @@ class RpcEdgeTests(unittest.TestCase):
     def test_server_setup_unlinks_stale_socket(self):
         stale_path = self.base / "stale.sock"
         stale_path.write_text("stale content")
-        server2 = rpc.RpcServer(self.ctl, stale_path)
+        server2 = rpc.RpcServer(self.ctl, stale_path, pipe_name=pipe_name_for(self))
         server2.start()
         self.assertTrue(os.path.exists(stale_path))
         server2.close()
@@ -1151,6 +1520,146 @@ class CtlBranchTests(unittest.TestCase):
         res = self.ctl.run_command(["curves", "night", "--runtime-dir", str(self.runtime_dir)])
         self.assertIn("night:", res.stdout)
 
+    def test_flat_options_refuse_typos(self):
+        """The RPC handlers ignore keys they do not know on purpose - the
+        dashboard posts whole objects back - so a typo on the command line used
+        to report success while nothing moved. The CLI knows exactly which keys
+        it forwards, so it is the layer that refuses one.
+        """
+        with self.assertRaises(SystemExit) as refused:
+            self.ctl.run_command(
+                ["fans", "configure", "fan1", "maxduty=60", "--runtime-dir", str(self.runtime_dir)]
+            )
+        message = str(refused.exception)
+        self.assertIn("unknown option 'maxduty'", message)
+        self.assertIn("max_duty", message)
+
+        with self.assertRaises(SystemExit) as plural:
+            self.ctl.run_command(
+                ["history", "query", "fan=fan1", "--runtime-dir", str(self.runtime_dir)]
+            )
+        self.assertIn("unknown option 'fan'", str(plural.exception))
+
+        # The accepted spellings still work, and reach the config.
+        self.ctl.run_command(
+            ["fans", "configure", "fan1", "max_duty=60", "--runtime-dir", str(self.runtime_dir)]
+        )
+        self.assertEqual(self.controller.config["fans"]["fan1"]["max_duty"], 60)
+        tested = self.ctl.run_command(
+            ["fans", "test", "fan1", "delta=10", "duration_ms=600",
+             "--runtime-dir", str(self.runtime_dir)]
+        )
+        self.assertIn("duty", json.loads(tested.stdout))
+
+        # expected_revision is the protocol's own key, so it is accepted
+        # everywhere and never advertised as a per-command option.
+        accepted = self.ctl.run_command(
+            ["history", "query", 'fans=["fan1"]', "expected_revision=1",
+             "--runtime-dir", str(self.runtime_dir)]
+        )
+        self.assertIsInstance(json.loads(accepted.stdout), dict)
+
+    def test_control_objects_refuse_unknown_keys(self):
+        """The handler reads only type/curve_ref/temp_source/target and keeps the
+        fan's existing values for anything else, so a plausible slip like
+        {"type":"manual","duty":50} switched the fan to manual at its OLD target
+        and engaged the consent flag while the requested 50% never arrived.
+        "duty" is this project's own vocabulary in min_duty/max_duty.
+        """
+        before = self.controller.config["fans"]["fan1"]["control"]
+        with self.assertRaises(SystemExit) as refused:
+            self.ctl.run_command(
+                ["fans", "configure", "fan1", 'control={"type":"manual","duty":50}',
+                 "--runtime-dir", str(self.runtime_dir)]
+            )
+        message = str(refused.exception)
+        self.assertIn("unknown control key 'duty'", message)
+        self.assertIn("target", message)
+        self.assertEqual(self.controller.config["fans"]["fan1"]["control"], before)
+        self.assertFalse(self.controller._mode_engaged_by_user)
+
+        # The keys the handler does read still work.
+        self.ctl.run_command(
+            ["fans", "configure", "fan1", 'control={"type":"manual","target":55}',
+             "--runtime-dir", str(self.runtime_dir)]
+        )
+        control = self.controller.config["fans"]["fan1"]["control"]
+        self.assertEqual((control["type"], control["target"]), ("manual", 55))
+
+    def test_configure_refuses_values_it_cannot_apply(self):
+        """Three ways a value used to be quietly misread: `enabled=no` reached
+        the handler as the string "no" (bool("no") is True, so asking to disable
+        a fan enabled it), an unrecognised temp_source was replaced by a
+        default, and a key belonging to another control type was ignored while
+        the call reported success.
+        """
+        # A word the user types must mean what it says.
+        self.ctl.run_command(
+            ["fans", "configure", "fan1", "enabled=no", "--runtime-dir", str(self.runtime_dir)]
+        )
+        self.assertFalse(self.controller.config["fans"]["fan1"]["enabled"])
+        with self.assertRaises(SystemExit) as misspelled:
+            self.ctl.run_command(
+                ["fans", "configure", "fan1", "enabled=fales", "--runtime-dir", str(self.runtime_dir)]
+            )
+        self.assertIn("enabled must be one of", str(misspelled.exception))
+        self.assertFalse(self.controller.config["fans"]["fan1"]["enabled"])
+
+        with self.assertRaises(SystemExit) as source:
+            self.ctl.run_command(
+                ["fans", "configure", "fan1", 'control={"type":"profile","temp_source":"cpuz"}',
+                 "--runtime-dir", str(self.runtime_dir)]
+            )
+        self.assertIn("temp_source must be cpu or gpu", str(source.exception))
+
+        with self.assertRaises(SystemExit) as mismatched:
+            self.ctl.run_command(
+                ["fans", "configure", "fan1", 'control={"type":"linked","target":30}',
+                 "--runtime-dir", str(self.runtime_dir)]
+            )
+        message = str(mismatched.exception)
+        self.assertIn("control key 'target' is not used by type 'linked'", message)
+        self.assertIn("accepted for that type: type", message)
+
+        # The daemon stores and republishes all four keys, so the whole object
+        # it reports has to stay valid input - otherwise `fans list` output
+        # could not be fed back into `fans configure`.
+        published = self.controller.config["fans"]["fan1"]["control"]
+        self.ctl.run_command(
+            ["fans", "configure", "fan1", "control=" + json.dumps(published),
+             "--runtime-dir", str(self.runtime_dir)]
+        )
+        self.assertEqual(self.controller.config["fans"]["fan1"]["control"], published)
+
+        # The spellings and keys the handler does read still work.
+        self.ctl.run_command(
+            ["fans", "configure", "fan1", "enabled=on",
+             'control={"type":"profile","temp_source":"gpu"}',
+             "--runtime-dir", str(self.runtime_dir)]
+        )
+        fan = self.controller.config["fans"]["fan1"]
+        self.assertTrue(fan["enabled"])
+        self.assertEqual(
+            (fan["control"]["type"], fan["control"]["temp_source"]), ("profile", "gpu")
+        )
+
+    def test_help_documents_mode_and_profile_values(self):
+        """`fan-ctl --help` is where someone looks before typing a mode, and
+        the accepted values live in the constants: pin the copy so the two
+        cannot drift apart.
+        """
+        with mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            with self.assertRaises(SystemExit) as exit_code:
+                self.ctl.run_command(["--help"])
+        self.assertEqual(exit_code.exception.code, 0)
+        # argparse wraps the epilog to the terminal width, so compare it as
+        # one line instead of pinning a wrap point.
+        help_text = " ".join(out.getvalue().split())
+        self.assertIn("mode accepts: manual, curve, released", help_text)
+        self.assertIn(
+            "profile accepts: silent, balanced, performance, custom (or 'cycle')", help_text
+        )
+
         with self.assertRaises(SystemExit):
             self.ctl.run_command(["curves", "load", "missing_curve", "--runtime-dir", str(self.runtime_dir)])
         with self.assertRaises(SystemExit):
@@ -1175,6 +1684,49 @@ class CtlBranchTests(unittest.TestCase):
             self.ctl.run_command(["config", "nokeyvalue", "--runtime-dir", str(self.runtime_dir)])
         with self.assertRaises(SystemExit):
             self.ctl.run_command(["config", "unknown_key=10", "--runtime-dir", str(self.runtime_dir)])
+        # `mode` and `profile` are not config keys, and they are the two a user
+        # reaches for here: the refusal has to name the command that does work -
+        # with the values that command actually accepts - and it must not have
+        # touched the daemon on the way out.
+        revision = self.controller.config["revision"]
+        for item, hint in (
+            ("mode=curve", "use: fan-ctl mode <manual|curve|released>"),
+            ("profile=silent", "use: fan-ctl profile <name>"),
+        ):
+            with self.assertRaises(SystemExit) as refused:
+                self.ctl.run_command(["config", item, "--runtime-dir", str(self.runtime_dir)])
+            self.assertIn(hint, str(refused.exception))
+        self.assertEqual(self.controller.config["revision"], revision)
+
+    def test_every_advertised_mode_is_accepted(self):
+        """The refusal above advertises a value list, so the list has to be the
+        one the CLI (and the daemon behind it) accepts: an advertised mode that
+        errors is worse than no hint at all.
+
+        LEGACY_MODES is derived from LEGACY_MODE_MAP, so equality between them
+        proves nothing - what needs proving is that the *advertised* names work
+        end to end, which is what this does."""
+        for mode in policy.LEGACY_MODES:
+            res = self.ctl.run_command(["mode", mode, "--runtime-dir", str(self.runtime_dir), "--json"])
+            self.assertEqual(json.loads(res.stdout)["mode"], mode)
+        with self.assertRaises(SystemExit) as refused:
+            self.ctl.run_command(["mode", "auto", "--runtime-dir", str(self.runtime_dir)])
+        # "auto" is the v2 storage name, never a client-facing mode.
+        self.assertIn("manual, curve, released", str(refused.exception))
+
+    def test_manual_set_reports_the_duty_the_pipeline_applies(self):
+        """0% is a legal target that the engine lifts to the manual floor, so
+        the CLI must not claim a duty the hardware never sees."""
+        floor = self.controller.handle("capabilities")["manual_min_duty"]
+        res = self.ctl.run_command(["set", "1", "0", "--runtime-dir", str(self.runtime_dir)])
+        self.assertIn(f"-> {floor}%", res.stdout)
+        self.assertIn("manual floor", res.stdout)
+        self.assertEqual(self.controller.handle("snapshot")["targets"]["1"], floor)
+        # above the floor the requested duty passes through untouched
+        res = self.ctl.run_command(
+            ["set", "1", "60", "--runtime-dir", str(self.runtime_dir), "--json"])
+        self.assertEqual(json.loads(res.stdout)["pct"], 60)
+        self.assertNotIn("manual floor", res.stdout)
 
     def test_config_keys_and_display(self):
         # Show all config
@@ -1183,6 +1735,49 @@ class CtlBranchTests(unittest.TestCase):
         # Update remaining keys, including max_duty
         res = self.ctl.run_command(["config", "max_duty=80", "theme=light", "linked=1", "--runtime-dir", str(self.runtime_dir), "--json"])
         self.assertEqual(json.loads(res.stdout)["updated"]["max_duty"], 80)
+
+    def test_config_refuses_values_it_cannot_apply(self):
+        """An invalid value used to be dropped (theme), coerced to the opposite
+        (linked=ture -> False) or escape as a traceback (max_duty=abc). Each of
+        those reports success while the config ends up saying something the
+        user did not ask for.
+        """
+        def readback():
+            res = self.ctl.run_command(["config", "--runtime-dir", str(self.runtime_dir), "--json"])
+            return json.loads(res.stdout)
+
+        # `linked` is derived from the fans' control types, so read it through
+        # the CLI instead of the raw config document.
+        before = readback()["linked"]
+        with self.assertRaises(SystemExit) as theme:
+            self.ctl.run_command(["config", "theme=blue", "--runtime-dir", str(self.runtime_dir)])
+        self.assertIn("theme must be dark or light", str(theme.exception))
+
+        with self.assertRaises(SystemExit) as linked:
+            self.ctl.run_command(["config", "linked=ture", "--runtime-dir", str(self.runtime_dir)])
+        self.assertIn("linked must be one of", str(linked.exception))
+        self.assertEqual(readback()["linked"], before)
+
+        with self.assertRaises(SystemExit) as number:
+            self.ctl.run_command(["config", "max_duty=abc", "--runtime-dir", str(self.runtime_dir)])
+        self.assertIn("max_duty must be an integer", str(number.exception))
+
+        with self.assertRaises(SystemExit) as dotted:
+            self.ctl.run_command(
+                ["config", "notifications.enabled=true", "--runtime-dir", str(self.runtime_dir)]
+            )
+        self.assertIn("unknown config key", str(dotted.exception))
+
+        # The spellings a user actually types still work.
+        res = self.ctl.run_command(
+            ["config", "theme=light", "linked=on", "max_duty=80",
+             "--runtime-dir", str(self.runtime_dir), "--json"]
+        )
+        self.assertEqual(json.loads(res.stdout)["updated"],
+                         {"theme": "light", "linked": True, "max_duty": 80})
+        applied = readback()
+        self.assertEqual(applied["theme"], "light")
+        self.assertTrue(applied["linked"])
 
     def test_main_cli_entry_exceptions(self):
         with mock.patch("sys.argv", ["fan-ctl", "status", "--runtime-dir", str(self.runtime_dir)]):
@@ -1217,6 +1812,7 @@ class DaemonInProcessTests(unittest.TestCase):
                 config=str(cfg),
                 runtime_dir=str(rdir),
                 fans=2,
+                pipe_name=None,
             )
             # Run 1 tick then stop
             def fake_sleep(_dur):
@@ -1233,9 +1829,11 @@ class DaemonInProcessTests(unittest.TestCase):
                 interval=0.01,
                 config=str(cfg),
                 runtime_dir=str(rdir),
+                data_dir=str(pathlib.Path(tmp) / "data"),
                 backend="auto",
                 device=None,
                 fans=2,
+                pipe_name=None,
             )
             def fake_sleep(_dur):
                 # trigger reload and then stop
@@ -1249,6 +1847,87 @@ class DaemonInProcessTests(unittest.TestCase):
                  mock.patch("time.sleep", side_effect=fake_sleep):
                 daemon.run(args)
 
+    def test_tick_loop_observes_stop_before_a_long_interval_elapses(self):
+        # The wait between ticks must not outlive a shutdown request: Windows
+        # terminates a console process a few seconds after CTRL_CLOSE_EVENT,
+        # and the EC release has to happen inside that window.
+        stub = mock.MagicMock()
+        stub.tick_control.return_value = None
+        flag = {"stopped": False}
+
+        def request_stop():
+            time.sleep(0.3)
+            flag["stopped"] = True
+
+        thread = threading.Thread(target=request_stop)
+        thread.start()
+        started = time.monotonic()
+        try:
+            for _decision in daemon._tick_loop(stub, lambda: flag["stopped"], 5.0):
+                pass
+        finally:
+            thread.join()
+        self.assertLess(time.monotonic() - started, 3.0)
+
+class DesktopAlertTests(unittest.TestCase):
+    """The alert policy both shells share (fan_gtk delivers with Gio, the
+    Windows shell with a tray balloon)."""
+
+    def setUp(self):
+        self.sent = []
+        self.alerts = alerts.DesktopAlerts(
+            lambda title, body, key: self.sent.append((title, body, key)))
+
+    @staticmethod
+    def _snap(temp=60.0, critical=95, desktop=True, critical_alerts=True, notifications=()):
+        return {
+            "control_temp": temp,
+            "critical_temp": critical,
+            "alerts": {"desktop": desktop},
+            "critical_alerts": critical_alerts,
+            "notifications": list(notifications),
+        }
+
+    def test_critical_alert_fires_once_and_rearms_after_cooling(self):
+        self.alerts.maybe_notify(self._snap(temp=96.0))
+        self.alerts.maybe_notify(self._snap(temp=97.0))
+        self.assertEqual(len(self.sent), 1)
+        title, body, key = self.sent[0]
+        self.assertEqual(title, "Fan Control")
+        self.assertEqual(body, "Critical control temperature: 96.0°C. Maximum cooling engaged.")
+        self.assertEqual(key, "critical-temp")
+
+        self.alerts.maybe_notify(self._snap(temp=80.0))
+        self.alerts.maybe_notify(self._snap(temp=96.0))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_alerts_respect_the_configured_switches(self):
+        self.alerts.maybe_notify(self._snap(temp=96.0, desktop=False))
+        self.alerts.maybe_notify(self._snap(temp=96.0, critical_alerts=False))
+        self.assertEqual(self.sent, [])
+
+        self.alerts.maybe_notify(self._snap(temp=96.0))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_rule_notifications_are_delivered_once_each(self):
+        events = [{"rule": "hot", "message": "Fan boost", "seq": 1}]
+        self.alerts.maybe_notify(self._snap(notifications=events))
+        self.alerts.maybe_notify(self._snap(notifications=events))
+        self.assertEqual(self.sent, [("Fan Control automation", "Fan boost", "rule-hot")])
+
+        self.alerts.maybe_notify(self._snap(notifications=[
+            {"rule": "hot", "message": "Fan boost", "seq": 1},
+            {"rule": "quiet", "message": "Fans eased", "seq": 2},
+        ]))
+        self.assertEqual(self.sent[-1], ("Fan Control automation", "Fans eased", "rule-quiet"))
+
+    def test_disabled_alerts_do_not_replay_after_being_enabled(self):
+        events = [{"rule": "hot", "message": "Fan boost", "seq": 7}]
+        self.alerts.maybe_notify(self._snap(desktop=False, notifications=events))
+        self.alerts.maybe_notify(self._snap(notifications=events))
+        self.assertEqual(self.sent, [])
+
+
 @unittest.skipUnless(has_gi, "PyGObject (gi) not installed")
 class GtkLogicTests(unittest.TestCase):
     def setUp(self):
@@ -1259,7 +1938,7 @@ class GtkLogicTests(unittest.TestCase):
         self.rdir.mkdir()
         self.sock_path = self.rdir / rpc.SOCKET_NAME
         self.controller = controller.FanController(backend.DemoBackend(), self.cfg_path, self.rdir, demo=True)
-        self.server = rpc.RpcServer(self.controller, self.sock_path)
+        self.server = rpc.RpcServer(self.controller, self.sock_path, pipe_name=pipe_name_for(self))
         self.server.start()
         self.client = rpc.RpcClient(self.sock_path)
         self.client.connect()
@@ -1270,6 +1949,41 @@ class GtkLogicTests(unittest.TestCase):
         self.server.close()
         self.controller.close()
         self.tmp.cleanup()
+
+    def _fake_app(self, runtime_dir):
+        class _FakeApp:
+            pass
+
+        app = _FakeApp()
+        app.args = argparse.Namespace(demo=False, config=str(self.cfg_path), runtime_dir=runtime_dir)
+        app.runtime = pathlib.Path(self.rdir)
+        app._rpc = None
+        return app
+
+    def test_private_runtime_dir_does_not_start_the_installed_service(self):
+        """The systemd unit runs on the default runtime dir and socket: a client
+        aimed at an explicit --runtime-dir must not start it, nor wait for it."""
+        app = self._fake_app(str(self.rdir))
+        with mock.patch.object(self.gtk_mod, "RpcClient") as client_cls, \
+                mock.patch.object(self.gtk_mod, "subprocess") as subprocess_mod, \
+                mock.patch.object(self.gtk_mod.time, "sleep") as sleep:
+            client_cls.return_value.connect.side_effect = ConnectionError("no daemon")
+            with self.assertRaises(RuntimeError) as ctx:
+                self.gtk_mod.FanApplication._setup_controller(app)
+        subprocess_mod.run.assert_not_called()
+        sleep.assert_not_called()
+        self.assertIn("--runtime-dir", str(ctx.exception))
+
+    def test_default_runtime_dir_starts_the_installed_service(self):
+        app = self._fake_app(None)
+        with mock.patch.object(self.gtk_mod, "RpcClient") as client_cls, \
+                mock.patch.object(self.gtk_mod, "subprocess") as subprocess_mod, \
+                mock.patch.object(self.gtk_mod.time, "sleep"):
+            client_cls.return_value.connect.side_effect = ConnectionError("no daemon")
+            with self.assertRaises(RuntimeError) as ctx:
+                self.gtk_mod.FanApplication._setup_controller(app)
+        self.assertEqual(subprocess_mod.run.call_args.args[0], ["systemctl", "start", "fan-daemon"])
+        self.assertIn("systemctl start fan-daemon", str(ctx.exception))
 
     def test_adapters(self):
         inproc = self.gtk_mod._InProcessAdapter(self.controller)
@@ -1295,10 +2009,9 @@ class GtkLogicTests(unittest.TestCase):
         app._update_header({"updated": time.time() - 10, "fault_missing": 3})
         app._update_header({"updated": time.time(), "critical_active": True})
 
-        # Test _push_snapshot and _push_history
+        # Test _push_snapshot
         app._push_snapshot(full=True)
         app._push_snapshot(full=False)
-        app._push_history()
 
         # Test _teardown
         app._teardown()
@@ -1326,8 +2039,54 @@ class GtkLogicTests(unittest.TestCase):
         broken_tray._set_profile("silent")
         broken_tray.send_notification.assert_called_once()
 
+    def test_open_gui_forwards_a_private_runtime_dir(self):
+        """The tray opens a second dashboard: a private --runtime-dir must ride
+        along, or that window would target the default instance instead."""
+        args = argparse.Namespace(demo=False, config=str(self.cfg_path), runtime_dir=str(self.rdir))
+        tray = self.gtk_mod.TrayApplication(args)
+        tray.popover = mock.MagicMock()
+        with mock.patch.object(self.gtk_mod.subprocess, "Popen") as popen:
+            tray._open_gui()
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--runtime-dir") + 1], str(self.rdir))
+        self.assertIn("--config", cmd)
+
+    def test_open_gui_omits_the_runtime_dir_when_default(self):
+        args = argparse.Namespace(demo=False, config=str(self.cfg_path), runtime_dir=None)
+        tray = self.gtk_mod.TrayApplication(args)
+        tray.popover = mock.MagicMock()
+        with mock.patch.object(self.gtk_mod.subprocess, "Popen") as popen:
+            tray._open_gui()
+        self.assertNotIn("--runtime-dir", popen.call_args.args[0])
+
+    def test_demo_tray_targets_the_demo_instance(self):
+        """A tray started with --demo must not drive the real daemon: its
+        profile changes route over the socket, so it has to reach the demo
+        instance's socket, not the machine-wide one."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chosen = str(pathlib.Path(tmp) / "demo")
+            with mock.patch.dict(os.environ, {"FAN_CONTROL_DEMO_RUNTIME": chosen}), \
+                    mock.patch.object(runtime, "_demo_runtime", None):
+                args = argparse.Namespace(demo=True, config=str(self.cfg_path), runtime_dir=None)
+                tray = self.gtk_mod.TrayApplication(args)
+            self.assertEqual(tray.runtime, pathlib.Path(chosen))
+
 
 class GuiTests(unittest.TestCase):
+    def test_backend_flag_only_overrides_detection_when_given(self):
+        """An omitted --backend must leave FAN_CONTROL_BACKEND in charge."""
+        gui_mod = load("fan_gui", "fan-gui.py")
+        for argv, expected in (
+            (["fan-gui", "--headless-smoke"], mock.call(None, None)),
+            (["fan-gui", "--headless-smoke", "--backend", "clevo_acpi"], mock.call("clevo_acpi", None)),
+        ):
+            with mock.patch.object(gui_mod, "detect_backend") as detect, \
+                 mock.patch.object(gui_mod, "FanController"), \
+                 mock.patch.object(gui_mod, "_write_console", return_value=True), \
+                 mock.patch("sys.argv", argv):
+                gui_mod.main()
+            self.assertEqual(detect.call_args, expected)
+
     def test_headless_smoke(self):
         gui_mod = load("fan_gui", "fan-gui.py")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1346,6 +2105,92 @@ class GuiTests(unittest.TestCase):
             self.assertIn("fan1", data)
             self.assertTrue(data["demo"])
 
+    def test_headless_smoke_scopes_history_to_an_overridden_runtime_dir(self):
+        """--headless-smoke without --demo calls tick_history(): a private
+        runtime dir must keep that write out of the machine-wide database."""
+        gui_mod = load("fan_gui", "fan-gui.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = pathlib.Path(tmp) / "run"
+            args = argparse.Namespace(
+                demo=False,
+                config=str(pathlib.Path(tmp) / "fan-control.json"),
+                runtime_dir=str(run_dir),
+                backend="auto",
+                device=None,
+            )
+            with mock.patch.dict(os.environ), \
+                    mock.patch.object(gui_mod, "detect_backend", return_value=mock.MagicMock()), \
+                    mock.patch.object(gui_mod, "FanController") as controller, \
+                    mock.patch.object(gui_mod, "_write_console", return_value=True):
+                os.environ.pop("FAN_CONTROL_DATA_DIR", None)
+                gui_mod._headless_smoke(args)
+        self.assertEqual(controller.call_args.kwargs["data_dir"], str(run_dir))
+
+    def _main_captured_args(self, argv, environ):
+        """Run main() with the given argv and FAN_CONTROL_* environment.
+
+        Ambient FAN_CONTROL_* variables are removed unless the caller passes
+        them, so an exported FAN_CONTROL_CONFIG cannot change what the
+        launcher derives (the README tells people to export it)."""
+        gui_mod = load("fan_gui", "fan-gui.py")
+        captured = {}
+        with mock.patch.object(gui_mod, "_headless_smoke",
+                               side_effect=lambda args: captured.update(vars(args))), \
+                mock.patch("sys.argv", argv), \
+                mock.patch.dict(os.environ, environ):
+            for key in [k for k in os.environ if k.startswith("FAN_CONTROL_")]:
+                if key not in environ:
+                    del os.environ[key]
+            gui_mod.main()
+        return captured
+
+    def test_demo_run_redirects_the_default_config_into_the_demo_dir(self):
+        """--demo must never write the machine-wide config: with the default
+        config path the launcher redirects it into the demo instance's own
+        runtime directory, where the rest of the demo's state lives."""
+        captured = self._main_captured_args(["fan-gui", "--demo", "--headless-smoke"], {})
+        config = pathlib.Path(captured["config"])
+        self.assertEqual(config.name, "config.json")
+        self.assertEqual(config.parent, runtime.demo_runtime())
+        self.assertNotEqual(config.parent, pathlib.Path(tempfile.gettempdir()))
+
+    def test_demo_run_keeps_an_explicit_config(self):
+        """FAN_CONTROL_CONFIG is an explicit choice: --demo must not override it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            chosen = str(pathlib.Path(tmp) / "chosen.json")
+            captured = self._main_captured_args(
+                ["fan-gui", "--demo", "--headless-smoke"], {"FAN_CONTROL_CONFIG": chosen})
+        self.assertEqual(captured["config"], chosen)
+
+    def test_demo_config_follows_a_private_runtime_dir(self):
+        """--demo --runtime-dir X is a private demo instance: its controller and
+        history live in X, so the demo config must land there too."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = str(pathlib.Path(tmp) / "run")
+            captured = self._main_captured_args(
+                ["fan-gui", "--demo", "--runtime-dir", run_dir, "--headless-smoke"], {})
+        self.assertEqual(captured["config"], str(pathlib.Path(run_dir) / "config.json"))
+
+    def test_root_refuses_caller_chosen_paths(self):
+        """A --runtime-dir through pkexec or sudo would let an unprivileged
+        caller choose where root creates and locks the runtime directory.
+        --headless-smoke keeps the test terminating even if the refusal is
+        broken: without it a mutated guard would launch a real dashboard."""
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(os, "geteuid", create=True, return_value=0):
+            planted = str(pathlib.Path(tmp) / "planted")
+            with self.assertRaises(SystemExit) as ctx:
+                self._main_captured_args(
+                    ["fan-gui", "--runtime-dir", planted, "--headless-smoke"], {})
+        self.assertIn("refusing --runtime-dir", str(ctx.exception))
+
+    def test_root_may_run_a_demo(self):
+        """--demo is a mode, not a path: it must keep working under root, with
+        the demo's state in the directory the demo resolves for itself."""
+        with mock.patch.object(os, "geteuid", create=True, return_value=0):
+            captured = self._main_captured_args(["fan-gui", "--demo", "--headless-smoke"], {})
+        self.assertEqual(pathlib.Path(captured["config"]).parent, runtime.demo_runtime())
+
 
 class DeepCoverageTests(unittest.TestCase):
     def setUp(self):
@@ -1356,7 +2201,7 @@ class DeepCoverageTests(unittest.TestCase):
         self.rdir.mkdir()
         self.sock_path = self.rdir / rpc.SOCKET_NAME
         self.controller = controller.FanController(backend.DemoBackend(), self.cfg_path, self.rdir, demo=True)
-        self.server = rpc.RpcServer(self.controller, self.sock_path)
+        self.server = rpc.RpcServer(self.controller, self.sock_path, pipe_name=pipe_name_for(self))
         self.server.start()
         self.client = rpc.RpcClient(self.sock_path)
         self.client.connect()
@@ -1376,23 +2221,24 @@ class DeepCoverageTests(unittest.TestCase):
         app.webview = mock.MagicMock()
         app.status_label = mock.MagicMock()
 
-        # Test _push_snapshot and _push_history with active webview
+        # Test _push_snapshot with active webview
         self.assertTrue(app._push_snapshot(full=True))
         self.assertTrue(app._push_snapshot(full=False))
-        self.assertTrue(app._push_history())
 
         # Test _push_snapshot when RPC raises error -> sets Daemon unreachable
         with mock.patch.object(app._rpc, "handle", side_effect=RuntimeError("connection dropped")):
             self.assertTrue(app._push_snapshot(full=False))
-            self.assertTrue(app._push_history())
             self.assertTrue(app._update_header())
 
-        # Test _maybe_notify critical alert
-        app._notified_critical = False
-        app._maybe_notify({"control_temp": 100, "critical_temp": 95, "alerts": {"desktop": True}})
-        self.assertTrue(app._notified_critical)
-        app._maybe_notify({"control_temp": 80, "critical_temp": 95, "alerts": {"desktop": True}})
-        self.assertFalse(app._notified_critical)
+        # Test _maybe_notify critical alert via the shared alert policy
+        with mock.patch.object(app, "send_notification") as notify:
+            app._maybe_notify({"control_temp": 100, "critical_temp": 95, "alerts": {"desktop": True}})
+            self.assertEqual(notify.call_count, 1)
+            self.assertEqual(notify.call_args[0][0], "critical-temp")
+            app._maybe_notify({"control_temp": 80, "critical_temp": 95, "alerts": {"desktop": True}})
+            self.assertEqual(notify.call_count, 1)  # still critical: no repeat
+            app._maybe_notify({"control_temp": 100, "critical_temp": 95, "alerts": {"desktop": True}})
+            self.assertEqual(notify.call_count, 2)  # re-armed by the drop
 
         # Test _on_message with reply
         js_val = mock.MagicMock()
@@ -1451,12 +2297,125 @@ class DeepCoverageTests(unittest.TestCase):
                 self.client.call("snapshot")
             self.assertIn("oversized reply", str(ctx.exception))
 
+    def test_oversized_reply_is_reported_instead_of_wedging_the_client(self):
+        """A reply over the read limit must arrive as a normal error frame:
+        otherwise the client keeps the oversized tail buffered and every later
+        call reads it as that reply's prefix."""
+        class StubController:
+            def handle(self, method, params=None):
+                return {"blob": "x" * (rpc.MAX_MESSAGE + 4096)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / rpc.SOCKET_NAME
+            server = rpc.RpcServer(StubController(), path, pipe_name=pipe_name_for(self))
+            server.start()
+            try:
+                client = rpc.RpcClient(path)
+                try:
+                    with self.assertRaises(rpc.RpcError) as ctx:
+                        client.call("blob")
+                    self.assertEqual(ctx.exception.code, rpc.INTERNAL)
+                    self.assertIn("exceeds", str(ctx.exception))
+                    # The connection survives: the client can still talk.
+                    with self.assertRaises(rpc.RpcError):
+                        client.call("blob")
+                finally:
+                    client.close()
+            finally:
+                server.close()
+
+    def test_client_stays_usable_after_an_oversized_reply(self):
+        """A peer that sends an oversized line anyway must not poison the
+        client: it drops the socket and later calls keep working."""
+        huge = b"x" * (rpc.MAX_MESSAGE + 1024) + b"\n"
+        good = json.dumps({"ok": True, "result": {"mode": "balanced"}}).encode() + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(3)
+            # The client reads its transport from the port-marker file, so the
+            # stub can be a plain TCP listener on every platform.
+            path = base / rpc.SOCKET_NAME
+            path.write_text(str(listener.getsockname()[1]))
+
+            def serve():
+                for payload in (huge, good, good):
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.recv(4096)
+                        conn.sendall(payload)
+
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            client = rpc.RpcClient(path)
+            try:
+                # An oversized reply cannot be attributed to a request that was
+                # never delivered, so it is surfaced instead of re-sent (a
+                # re-send could run a mutation twice); the client must still be
+                # usable on a fresh connection afterwards.
+                with self.assertRaises(ConnectionError):
+                    client.call("snapshot")
+                self.assertEqual(client.call("snapshot"), {"mode": "balanced"})
+            finally:
+                client.close()
+                listener.close()
+                worker.join(timeout=5)
+
+    def test_closing_a_socket_drops_its_half_read_frame(self):
+        """A closed socket must not keep its oversized tail buffered, or the
+        next connection would read it as that reply's prefix."""
+        left, right = socket.socketpair()
+        try:
+            right.sendall(b"x" * 32)
+            with self.assertRaises(rpc._FrameTooLarge):
+                rpc._read_line(left, limit=8)
+            self.assertIn(left, rpc._READ_BUFFERS)
+            client = rpc.RpcClient(pathlib.Path("unused-control.sock"))
+            client._sock = left
+            client._close_socket()
+            self.assertNotIn(left, rpc._READ_BUFFERS)
+        finally:
+            right.close()
+
     def test_rpc_client_connection_refused_error(self):
-        with mock.patch("socket.socket.connect", side_effect=ConnectionRefusedError("refused")):
-            c = rpc.RpcClient(self.sock_path)
-            with self.assertRaises(ConnectionError) as ctx:
-                c.connect()
-            self.assertIn("fan-daemon is not running", str(ctx.exception))
+        marker = pathlib.Path(self.sock_path).read_text().strip()
+        if rpc._pipe_endpoint(marker):
+            # Named-pipe transport: pin the dead-daemon mapping directly and
+            # the client propagation through the narrow transport seam —
+            # no global DLL-loader mocks (they race live server threads).
+            self.assertIn(
+                "fan-daemon is not running",
+                rpc._pipe_open_error_message(rpc._WIN32_FILE_NOT_FOUND),
+            )
+            # A busy pipe means the daemon IS alive: the not-running hint would
+            # send the user to start a second daemon that then fights for the EC.
+            busy = rpc._pipe_open_error_message(rpc._WIN32_PIPE_BUSY)
+            self.assertIn("busy", busy)
+            self.assertNotIn("not running", busy)
+            # The fallback names the pipe that was actually tried, not the
+            # default, so an overridden endpoint is not misreported.
+            self.assertIn(
+                "fan-control-custom",
+                rpc._pipe_open_error_message(1, r"\\.\pipe\fan-control-custom"),
+            )
+            # ...and the client hands the name it actually tried to the message
+            # builder, not just the mapping function in isolation.
+            with mock.patch.object(rpc, "_win_open_pipe", return_value=(None, 1)):
+                with self.assertRaises(ConnectionError) as custom_ctx:
+                    rpc._win_pipe_connect(r"\\.\pipe\fan-control-custom")
+            self.assertIn("fan-control-custom", str(custom_ctx.exception))
+            with mock.patch.object(rpc, "_win_pipe_connect", side_effect=ConnectionError(
+                    rpc._pipe_open_error_message(rpc._WIN32_FILE_NOT_FOUND))):
+                c = rpc.RpcClient(self.sock_path)
+                with self.assertRaises(ConnectionError) as ctx:
+                    c.connect()
+        else:
+            with mock.patch("socket.socket.connect", side_effect=ConnectionRefusedError("refused")):
+                c = rpc.RpcClient(self.sock_path)
+                with self.assertRaises(ConnectionError) as ctx:
+                    c.connect()
+        self.assertIn("fan-daemon is not running", str(ctx.exception))
 
     def test_daemon_main_dry_run_entrypoint(self):
         def stop_immediately(_dur):
@@ -1493,26 +2452,22 @@ class DeepCoverageTests(unittest.TestCase):
         req_bad.finish_error.assert_called_once()
 
     @unittest.skipUnless(has_gi, "PyGObject (gi) not installed")
-    def test_gtk_eval_event_and_push_history_append(self):
+    def test_gtk_eval_event_live_dedup(self):
         args = argparse.Namespace(demo=True, config=str(self.cfg_path), runtime_dir=str(self.rdir), debug=False)
         app = self.gtk_mod.FanApplication(args)
         app.webview = mock.MagicMock()
         app.status_label = mock.MagicMock()
         app._setup_controller()
 
-        # Seed history
-        app._push_history()
-        # Append to history
-        self.controller.tick_history()
-        app._push_history()
-
         # Duplicate live suppression
         app._eval_event("live", {"temp": 50})
         app._eval_event("live", {"temp": 50})
+        app._eval_event("toast", {"message": "hi"})
         app._teardown()
 
     def test_tick_control_write_error_and_ping(self):
         # Test write error branch
+        self.controller.handle("mode", {"mode": "manual"})  # user consent
         with mock.patch.object(self.controller.backend, "write_duty", side_effect=backend.FanBackendError("write failed")):
             self.controller.state["mode"] = "manual"
             self.controller.state["targets"] = {"1": 50}
@@ -1635,7 +2590,7 @@ class PerFile95GateTests(unittest.TestCase):
         self.rdir.mkdir()
         self.sock_path = self.rdir / rpc.SOCKET_NAME
         self.controller = controller.FanController(backend.DemoBackend(), self.cfg_path, self.rdir, demo=True)
-        self.server = rpc.RpcServer(self.controller, self.sock_path)
+        self.server = rpc.RpcServer(self.controller, self.sock_path, pipe_name=pipe_name_for(self))
         self.server.start()
         self.client = rpc.RpcClient(self.sock_path)
         self.client.connect()
@@ -1677,6 +2632,7 @@ class PerFile95GateTests(unittest.TestCase):
             args = argparse.Namespace(
                 dry_run=False, interval=0.01, config=str(cfg),
                 runtime_dir=str(rdir), backend="auto", device=None, fans=2,
+                pipe_name=None,
             )
             def fake_sleep(_dur):
                 if hasattr(signal, "SIGHUP"):
@@ -1728,19 +2684,23 @@ class PerFile95GateTests(unittest.TestCase):
              mock.patch.object(self.controller.backend, "release", side_effect=backend.FanBackendError("rel err")):
             self.controller.tick_control()
 
-        # Fault re-lock fails (409-410)
+        # Fault re-lock fails (409-410). The consent gate suppresses duties
+        # until the user engages, so engage via a real `set` RPC first —
+        # otherwise the mocked lock error path is never reached.
         self.controller.state["mode"] = "curve"
         self.controller.tick_sensors()
         self.controller.tick_readback()
-        self.controller._released_for_fault = True
+        self.controller.handle("set", {"fan": 1, "pct": 40})
+        self.controller._ec_released = True
         self.controller._missing = 0
         with mock.patch.object(self.controller.backend, "lock", side_effect=backend.FanBackendError("relock err")):
             self.controller.tick_control()
 
-        # Ping fails (423-424)
+        # Ping fails (423-424) — same consent requirement.
         self.controller.state["mode"] = "curve"
         self.controller.tick_sensors()
         self.controller.tick_readback()
+        self.controller.handle("set", {"fan": 1, "pct": 40})
         self.controller.tick_control()
         self.controller.tick_readback()
         with mock.patch.object(self.controller.backend, "ping", side_effect=backend.FanBackendError("ping err")):
@@ -1785,8 +2745,12 @@ class PerFile95GateTests(unittest.TestCase):
                  mock.patch("os.chown", side_effect=PermissionError("no chown")):
                 rpc._give_group_access("/tmp")
 
-        # bind raises OSError in setup
-        with mock.patch("socket.socket.bind", side_effect=OSError("bind fail")):
+        # bind raises OSError in setup: socket.bind on POSIX, the pipe listener
+        # on the named-pipe transport. Both must fail for _setup to surface it,
+        # so patch the primitive of each.
+        with mock.patch("socket.socket.bind", side_effect=OSError("bind fail")), \
+             mock.patch.object(rpc._WinPipeServer, "create_listener",
+                               side_effect=OSError("bind fail")):
             srv = rpc.RpcServer(self.controller, "/tmp/test-bad-bind.sock")
             with self.assertRaises(OSError):
                 srv._setup()
@@ -1880,11 +2844,6 @@ class PerFile95GateTests(unittest.TestCase):
         app._push_live()
         app._push_full()
 
-        # _push_history with history-append (covers line 370)
-        app._history_seeded = True
-        with mock.patch.object(app._rpc, "handle", return_value={"history": [{"time": 100}]}):
-            app._push_history()
-
         # _update_header_status text change (covers line 375)
         app.status_label.get_text.return_value = "Old"
         app._update_header_status("New")
@@ -1921,7 +2880,6 @@ class PerFile95GateTests(unittest.TestCase):
         # stop.is_set() guards
         app.stop.set()
         self.assertFalse(app._push_snapshot())
-        self.assertFalse(app._push_history())
         self.assertFalse(app._update_header())
         app.stop.clear()
 

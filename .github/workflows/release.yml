@@ -17,9 +17,41 @@ env:
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  verify:
+    name: Verify the tagged tree
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # `make dist` asserts the release tag exists. A shallow checkout of a
+          # branch (workflow_dispatch) fetches no tags, so ask for all history.
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # `dist` depends on `check`, which runs check_versions.py and
+      # check_inventories.py: a tag whose version or packaging inventory has
+      # drifted fails here instead of publishing assets. The tarball it
+      # archives from the tag is also the Source0 the RPM spec builds from, so
+      # it ships with the release rather than being reproduced by hand.
+      - name: Build the source tarball
+        run: make dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          # LICENSE rides along so the release page can show the terms beside
+          # the binaries: `publish` only downloads artifacts and never checks
+          # out the tree, so the file has to arrive through an artifact. This
+          # also fails a tag that does not contain it, before anything ships.
+          path: |
+            fan-control-*.tar.gz
+            LICENSE
+          if-no-files-found: error
+
   windows-exe:
     name: Windows one-file executables
     runs-on: windows-latest
+    needs: verify
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -38,9 +70,78 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller -r requirements-windows.txt
+          python -m pip install pyinstaller -r requirements-windows.txt
       - name: Build one-file executables
-        run: pyinstaller --clean -y packaging\windows\fan-control-onefile.spec
+        run: python -m PyInstaller --clean -y packaging\windows\fan-control-onefile.spec
+      - name: Smoke-test the one-file executables
+        run: |
+          # CI's frozen-daemon smoke covers the *onedir* spec only, so a failure
+          # that affects just the onefile archive (spec drift, a datas entry that
+          # stopped resolving, a corrupt bundle) would reach the release
+          # unnoticed. --diagnose opens no EC and exits, which proves the archive
+          # unpacks and every module imports; the demo run then proves it serves,
+          # and the shipped client proves the two exes agree.
+          #
+          # GitHub runs PowerShell steps with $ErrorActionPreference = 'Stop',
+          # which turns a native command's stderr into a terminating error. Every
+          # exit code below is checked explicitly instead, so a diagnostic that
+          # legitimately writes to stderr cannot abort the step before it says
+          # what went wrong.
+          $ErrorActionPreference = 'Continue'
+          $runDir = Join-Path $env:RUNNER_TEMP "fan-control-onefile-smoke"
+          New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+          foreach ($exe in "dist/fan-daemon.exe", "dist/fan-ctl.exe") {
+            if (-not (Test-Path $exe)) { throw "$exe was not produced by the onefile spec" }
+          }
+
+          $diagnosis = & "dist/fan-daemon.exe" --diagnose 2>&1
+          if ($LASTEXITCODE -ne 0) { $diagnosis; throw "fan-daemon.exe --diagnose exited $LASTEXITCODE" }
+          if (-not $diagnosis) { throw "fan-daemon.exe --diagnose printed nothing" }
+
+          $log = Join-Path $runDir "daemon.log"
+          $errLog = Join-Path $runDir "daemon.err.log"
+          # The pipe name is the same discipline CI uses: the default name is
+          # the one an installed daemon binds, and a runner that already has one
+          # would fail this daemon's first CreateNamedPipeW and fall back to TCP,
+          # passing the smoke over a transport it never meant to test.
+          $daemon = Start-Process -FilePath "dist/fan-daemon.exe" `
+            -ArgumentList "--backend", "demo", "--interval", "0.2", `
+              "--runtime-dir", $runDir, `
+              "--config", (Join-Path $runDir "config.json"), `
+              "--data-dir", (Join-Path $runDir "data"), `
+              "--pipe-name", "\\.\pipe\fan-control-release-smoke" `
+            -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru
+          if (-not $daemon) { throw "could not start dist/fan-daemon.exe" }
+          try {
+            $deadline = (Get-Date).AddSeconds(20)
+            do {
+              Start-Sleep -Milliseconds 250
+              # A onefile failure is usually the exe dying at startup (a datas
+              # entry that stopped resolving, a missing module), so stop probing
+              # the moment it exits instead of waiting out the deadline and
+              # blaming the client for it.
+              if ($daemon.HasExited) { break }
+              $status = & "dist/fan-ctl.exe" status --json --runtime-dir $runDir 2>$null
+            } while (($LASTEXITCODE -ne 0) -and (Get-Date) -lt $deadline)
+            if ($daemon.HasExited) {
+              Get-Content $log, $errLog -ErrorAction SilentlyContinue
+              # No exit code in the message: Start-Process -PassThru leaves
+              # ExitCode empty whenever the streams are redirected (verified
+              # against this shell), so the dumped output above is the
+              # diagnosis and a fabricated "(rc=)" would only mislead.
+              throw "the one-file daemon exited before the client could reach it"
+            }
+            if ($LASTEXITCODE -ne 0 -or -not $status) {
+              Get-Content $log, $errLog -ErrorAction SilentlyContinue
+              throw "the one-file client never reached the one-file daemon"
+            }
+          } finally {
+            # Onefile runs a bootloader that spawns the real process, so kill the
+            # tree rather than orphaning the child in its _MEI extraction dir.
+            if (-not $daemon.HasExited) { taskkill /PID $daemon.Id /T /F 2>$null | Out-Null }
+          }
+          $problems = Select-String -Path $log, $errLog -Pattern "Traceback|ModuleNotFoundError|ImportError" -ErrorAction SilentlyContinue
+          if ($problems) { $problems; throw "the one-file daemon logged an error" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
@@ -48,11 +149,14 @@ jobs:
             dist/fan-control.exe
             dist/fan-ctl.exe
             dist/fan-daemon.exe
+            scripts/install-service-windows.ps1
+            requirements-windows.txt
           if-no-files-found: error
 
   linux-appimage:
     name: Linux AppImage
     runs-on: ubuntu-24.04
+    needs: verify
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v5
@@ -106,7 +210,7 @@ jobs:
 
   publish:
     name: Publish release assets
-    needs: [windows-exe, linux-appimage]
+    needs: [verify, windows-exe, linux-appimage]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -119,7 +223,11 @@ jobs:
         run: |
           mkdir -p out
           cp artifacts/windows-exe/*.exe out/
+          cp artifacts/windows-exe/install-service-windows.ps1 out/
+          cp artifacts/windows-exe/requirements-windows.txt out/
           cp artifacts/linux-appimage/*.AppImage out/
+          cp artifacts/sdist/*.tar.gz out/
+          cp artifacts/sdist/LICENSE out/
           cd out
           sha256sum * > SHA256SUMS.txt
           gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \

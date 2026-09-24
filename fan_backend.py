@@ -43,7 +43,22 @@ try:
 except ImportError:
     fcntl = None
 
+from fan_ec_maps import EC_MAPS, REFERENCE_EC_MAP, EcRegisterMap
+
 MAX_DUTY_PERCENT = 100
+
+
+def _duty_raw(percent, pwm_max, pwm_release=None):
+    """Scale a duty percentage onto an EC's raw register range.
+
+    ``pwm_release`` names a raw value the EC reads as "return to firmware
+    auto" (Clevo 0xFF), so 100% must stop one step short of it - otherwise the
+    critical-temperature override would hand the fans back to firmware.
+    """
+    raw = round(int(percent) * pwm_max / MAX_DUTY_PERCENT)
+    ceiling = pwm_max if pwm_release is None else min(pwm_max, pwm_release - 1)
+    return max(0, min(ceiling, raw))
+
 
 # tuxedo_io ioctl encoding.
 # The tuxedo_io module supports both Uniwill (raw duty 0-198) and Clevo (raw duty 0-255)
@@ -150,6 +165,7 @@ class TuxedoIoBackend(FanBackend):
     name = "tuxedo_io"
     NATIVE_MAX = TUXEDO_NATIVE_MAX
     CLEVO_NATIVE_MAX = 255
+    UNIWILL_WMI_DEVICE = "ABBC0F72-8EA1-11D1-00A0-C90629100000-8"
 
     def __init__(self, path):
         self.fd = os.open(path, os.O_RDWR)
@@ -161,20 +177,35 @@ class TuxedoIoBackend(FanBackend):
         self._ensure_uniwill_wmi_bound()
         self.is_clevo = self._detect_clevo()
 
-    @staticmethod
-    def _ensure_uniwill_wmi_bound():
-        dev = "ABBC0F72-8EA1-11D1-00A0-C90629100000-8"
-        unbind_path = pathlib.Path(f"/sys/bus/wmi/drivers/uniwill-wmi/{dev}")
-        bind_dir = pathlib.Path("/sys/bus/wmi/drivers/uniwill_wmi")
-        bound_path = bind_dir / dev
-        if unbind_path.exists():
+    @classmethod
+    def _ensure_uniwill_wmi_bound(cls, sysfs=None):
+        """Move the Uniwill WMI device from ``uniwill-wmi`` onto ``uniwill_wmi``.
+
+        ``tuxedo_io``'s fan interface needs the OEM WMI device bound to the
+        in-tree ``uniwill_wmi`` driver. The move is skipped unless that driver
+        is actually present: unbinding first and then having nowhere to bind
+        leaves the device driverless for the rest of the boot, which disables
+        the OEM WMI functions (fans, keyboard backlight) the stock binding was
+        providing.
+        """
+        root = pathlib.Path(sysfs) if sysfs else pathlib.Path("/sys")
+        dev = cls.UNIWILL_WMI_DEVICE
+        bind_dir = root / "bus/wmi/drivers/uniwill_wmi"
+        if not bind_dir.exists() or (bind_dir / dev).exists():
+            return
+        unbind_dir = root / "bus/wmi/drivers/uniwill-wmi"
+        if (unbind_dir / dev).exists():
             try:
-                pathlib.Path("/sys/bus/wmi/drivers/uniwill-wmi/unbind").write_text(dev)
+                (unbind_dir / "unbind").write_text(dev)
             except OSError:
-                pass
-        if bind_dir.exists() and not bound_path.exists():
+                return
+        try:
+            (bind_dir / "bind").write_text(dev)
+        except OSError:
+            # Nowhere to land: restore the original binding rather than leave
+            # the device without a driver.
             try:
-                (bind_dir / "bind").write_text(dev)
+                (unbind_dir / "bind").write_text(dev)
             except OSError:
                 pass
 
@@ -563,11 +594,34 @@ class WindowsEcBackend(FanBackend):
     IBF_MASK = 0x02
     OBF_MASK = 0x01
 
+    # Software watchdog: release to firmware when no controller-driven duty
+    # commit happened for this long while manual writes are still asserted.
+    WATCHDOG_RELEASE_AFTER_S = 10.0
+
+    # Clevo-compatible EC via direct port I/O: one SET_FAN command byte
+    # (0x99) per fan, duty data written after each command; 0xFF releases
+    # firmware control. Kept as a register map so read paths stay uniform.
+    CLEVO_MAP = EcRegisterMap(
+        barebone_id=-1,
+        chassis_name="Clevo-compatible EC (direct port I/O)",
+        cpu_temp=0xCE,
+        gpu_temp=0xCF,
+        fan_rpm={1: 0xD3, 2: 0xD5, 3: 0xD7},
+        manual_mode=None,
+        manual_bit=0,
+        pwm_write={1: 0x99, 2: 0x99, 3: 0x99},
+        pwm_max=255,
+        pwm_release=0xFF,
+    )
+
     def __init__(self, dll_path=None):
         self._dll = None
         self._lock = threading.RLock()
         self._duties = {1: 0, 2: 0, 3: 0}
         self._is_winring0 = False
+        self._map = self.CLEVO_MAP
+        self._manual = False
+        self._last_watchdog = time.monotonic()
         self._dll_path = dll_path or self.find_driver_dll()
         if not self._dll_path:
             raise FanBackendError(
@@ -639,7 +693,7 @@ class WindowsEcBackend(FanBackend):
         return True
 
     def fans(self):
-        return [1, 2, 3]
+        return sorted(self._map.fan_rpm)
 
     def lock(self):
         pass
@@ -647,6 +701,7 @@ class WindowsEcBackend(FanBackend):
     def release(self):
         """Return control to EC firmware auto."""
         with self._lock:
+            self._manual = False
             try:
                 if self._wait_ibf_clear():
                     self._write_port(self.EC_CMD_PORT, self.EC_CMD_SET_FAN)
@@ -655,25 +710,48 @@ class WindowsEcBackend(FanBackend):
             except Exception:
                 pass
 
+    def _watchdog_check(self):
+        # Same contract as WindowsWmiBackend: a controller that stopped
+        # committing duties must not leave the last duty asserted forever.
+        if self._manual and \
+                time.monotonic() - self._last_watchdog > self.WATCHDOG_RELEASE_AFTER_S:
+            self.release()
+
+    def ping(self):
+        """Keep the software watchdog alive without an EC write.
+
+        The controller calls this on every tick that has no new duty to write,
+        which is the normal case once a target is settled. Without it the
+        watchdog cannot tell a live controller from a wedged one: it released
+        the EC to firmware auto ten seconds after the last duty change and
+        nothing re-locked it while the target stayed put, so manual control
+        silently stopped applying while the UI still reported the target.
+        """
+        with self._lock:
+            if self._manual:
+                self._last_watchdog = time.monotonic()
+
     def write_duty(self, fan, percent):
         try:
             pct = float(percent)
         except (TypeError, ValueError):
             raise FanBackendError(f"invalid duty {percent!r}") from None
         percent = max(0, min(MAX_DUTY_PERCENT, int(round(pct))))
-        raw = round(percent * 255 / MAX_DUTY_PERCENT)
+        raw = _duty_raw(percent, self._map.pwm_max, self._map.pwm_release)
         fan_idx = int(fan)
         with self._lock:
             self._duties[fan_idx] = percent
             try:
                 if self._wait_ibf_clear():
-                    self._write_port(self.EC_CMD_PORT, self.EC_CMD_SET_FAN)
+                    self._write_port(self.EC_CMD_PORT, self._map.pwm_write[fan_idx])
                     if self._wait_ibf_clear():
                         self._write_port(self.EC_DATA_PORT, fan_idx)
                         if self._wait_ibf_clear():
                             self._write_port(self.EC_DATA_PORT, raw)
             except Exception as exc:
                 raise FanBackendError(f"failed to write duty to EC port: {exc}") from exc
+            self._manual = True
+            self._last_watchdog = time.monotonic()
 
     def read_duty(self, fan):
         with self._lock:
@@ -685,7 +763,7 @@ class WindowsEcBackend(FanBackend):
                 if self._wait_ibf_clear():
                     self._write_port(self.EC_CMD_PORT, self.EC_CMD_READ_RAM)
                     if self._wait_ibf_clear():
-                        self._write_port(self.EC_DATA_PORT, 0xCE)
+                        self._write_port(self.EC_DATA_PORT, self._map.cpu_temp)
                         if self._wait_obf_set():
                             val = self._read_port(self.EC_DATA_PORT)
                             return float(val) if 0 < val <= 150 else None
@@ -699,7 +777,7 @@ class WindowsEcBackend(FanBackend):
                 if self._wait_ibf_clear():
                     self._write_port(self.EC_CMD_PORT, self.EC_CMD_READ_RAM)
                     if self._wait_ibf_clear():
-                        self._write_port(self.EC_DATA_PORT, 0xCF)
+                        self._write_port(self.EC_DATA_PORT, self._map.gpu_temp)
                         if self._wait_obf_set():
                             val = self._read_port(self.EC_DATA_PORT)
                             return float(val) if 0 < val <= 150 else None
@@ -709,11 +787,11 @@ class WindowsEcBackend(FanBackend):
 
     def read_rpm(self, fan):
         fan_idx = int(fan)
-        if fan_idx not in (1, 2, 3):
+        reg = self._map.fan_rpm.get(fan_idx)
+        if reg is None:
             return None
         with self._lock:
             try:
-                reg = 0xD3 if fan_idx == 1 else (0xD5 if fan_idx == 2 else 0xD7)
                 if self._wait_ibf_clear():
                     self._write_port(self.EC_CMD_PORT, self.EC_CMD_READ_RAM)
                     if self._wait_ibf_clear():
@@ -755,6 +833,8 @@ class _WmiEcTransport:
     WMI_METHOD = "GetSetULong"
     READ_OP = 0x0100
     COMM_FAILURE = 0xFEFEFEFE
+
+    BAREBONE_ID_ADDR = 0x0740
 
     def __init__(self):
         try:
@@ -812,6 +892,13 @@ class _WmiEcTransport:
         if ret == self.COMM_FAILURE:
             raise FanBackendError(f"EC write failed at 0x{address:04X}")
 
+    def read_barebone_id(self):
+        """Best-effort barebone-ID read; ``None`` when the EC is unreachable."""
+        try:
+            return self.read(self.BAREBONE_ID_ADDR)
+        except FanBackendError:
+            return None
+
     def close(self):
         self._object = None
 
@@ -819,27 +906,43 @@ class _WmiEcTransport:
 class WindowsWmiBackend(FanBackend):
     """Uniwill/Tongfang EC fan control over the ACPI WMI interface.
 
-    Manual control uses the EC user fan mode (``0x0751`` bit 6) together with
-    the direct PWM registers ``0x1804``/``0x1809`` on the EC's 0-200 scale.
-    Reading ``0x0751`` without the bit lets firmware automatic control resume.
+    The EC register layout is selected per barebone ID (EC address 0x0740)
+    from ``fan_ec_maps.EC_MAPS``. Manual control uses the EC user fan mode
+    (``0x0751`` bit 6) together with the direct PWM registers ``0x1804``/
+    ``0x1809`` on the EC's 0-200 scale. Reading ``0x0751`` without the bit
+    lets firmware automatic control resume. Requires Administrator access.
+
+    On a barebone ID that is not in ``EC_MAPS`` the backend stays read-only:
+    temperatures and RPM still work, but ``lock``/``write_duty`` raise and
+    ``release``/``ping`` are no-ops so firmware keeps automatic control.
     Requires Administrator access.
     """
 
     name = "windows_wmi"
 
-    EC_CPU_TEMP = 0x043E
-    EC_GPU_TEMP = 0x044F
-    EC_FAN_RPM = {1: 0x0464, 2: 0x046C}
-    EC_MANUAL_MODE = 0x0751
-    EC_MANUAL_BIT = 0x40
-    EC_PWM_WRITE = {1: 0x1804, 2: 0x1809}
-    PWM_MAX = 200
+    BAREBONE_ID_ADDR = 0x0740
+    WATCHDOG_RELEASE_AFTER_S = 10.0
 
-    def __init__(self, transport=None):
+    def __init__(self, transport=None, ec_map=None):
         self._transport = transport if transport is not None else _WmiEcTransport()
         self._lock = threading.RLock()
         self._manual = False
         self._duties = {1: 0, 2: 0}
+        self._last_hold = 0.0
+        self._hold_stop = threading.Event()
+        self._hold_thread = None
+        self._last_watchdog = time.monotonic()
+        self._barebone_id = None
+        resolved = ec_map
+        if resolved is None:
+            self._barebone_id = self._read_barebone_id_safe()
+            resolved = EC_MAPS.get(self._barebone_id) if self._barebone_id is not None else None
+        if resolved is not None:
+            self._map = resolved
+            self._can_write = True
+            return
+        self._map = REFERENCE_EC_MAP
+        self._can_write = False
 
     @classmethod
     def available(cls):
@@ -858,60 +961,159 @@ class WindowsWmiBackend(FanBackend):
         except (FileNotFoundError, OSError, subprocess.SubprocessError):
             return False
 
+    def _read_barebone_id_safe(self):
+        reader = getattr(self._transport, "read_barebone_id", None)
+        if callable(reader):
+            return reader()
+        try:
+            return self._transport.read(self.BAREBONE_ID_ADDR)
+        except FanBackendError:
+            return None
+
+    def _require_write_access(self):
+        if not self._can_write:
+            if self._barebone_id is not None:
+                raise FanBackendError(
+                    f"Unsupported Uniwill/Tongfang barebone ID 0x{self._barebone_id:02X} — "
+                    "refusing EC writes. Add your model to fan_ec_maps.EC_MAPS, or use "
+                    "--backend windows_ec / --demo."
+                )
+            raise FanBackendError(
+                "Cannot read the Uniwill barebone ID (EC 0x0740) — refusing EC writes. "
+                "Run as Administrator, or use --backend demo."
+            )
+
     def fans(self):
-        return [1, 2]
+        return sorted(self._map.fan_rpm)
 
     def lock(self):
+        self._require_write_access()
         with self._lock:
-            if not self._manual:
-                value = self._transport.read(self.EC_MANUAL_MODE)
-                if not value & self.EC_MANUAL_BIT:
-                    self._transport.write(self.EC_MANUAL_MODE, value | self.EC_MANUAL_BIT)
-                self._manual = True
+            thread = self._hold_thread
+            if thread is not None and thread.is_alive():
+                return
+            self._set_manual(True)
+            self._start_hold_thread()
 
     def release(self):
+        self._stop_hold_thread()
         with self._lock:
-            value = self._transport.read(self.EC_MANUAL_MODE)
-            if value & self.EC_MANUAL_BIT:
-                self._transport.write(self.EC_MANUAL_MODE, value & ~self.EC_MANUAL_BIT)
             self._manual = False
+            if self._can_write:
+                self._set_manual(False)
+
+    def _set_manual(self, enabled):
+        value = self._transport.read(self._map.manual_mode)
+        desired = (value | self._map.manual_bit) if enabled else (value & ~self._map.manual_bit)
+        if desired != value:
+            self._transport.write(self._map.manual_mode, desired)
+        self._manual = enabled
+
+    def _commit_duties(self):
+        for fan_index, address in self._map.pwm_write.items():
+            raw = _duty_raw(
+                self._duties.get(fan_index, 0), self._map.pwm_max, self._map.pwm_release
+            )
+            self._transport.write(address, raw)
+        self._last_hold = time.monotonic()
+
+    def _start_hold_thread(self):
+        if self._hold_thread is not None and self._hold_thread.is_alive():
+            return
+        self._hold_stop.clear()
+        self._hold_thread = threading.Thread(target=self._hold_loop, name="windows-fan-hold", daemon=True)
+        self._hold_thread.start()
+
+    def _stop_hold_thread(self):
+        self._hold_stop.set()
+        thread = self._hold_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
+        self._hold_thread = None
+
+    def _hold_loop(self):
+        stop = self._hold_stop
+        failures = 0
+        while not stop.wait(UNIWILL_HOLD_INTERVAL):
+            try:
+                with self._lock:
+                    if not self._manual:
+                        return
+                    self._commit_duties()
+                    self._watchdog_check()
+            except (OSError, FanBackendError):
+                failures += 1
+                if failures >= 5:
+                    return
+                continue
+            failures = 0
+
+    def _watchdog_check(self):
+        # If the controller has not committed a duty in WATCHDOG_RELEASE_AFTER_S,
+        # assume the daemon is wedged (UI gone, control thread hung) and hand
+        # the EC back to firmware rather than leaving the last duty pinned.
+        if self._can_write and self._manual and \
+                time.monotonic() - self._last_watchdog > self.WATCHDOG_RELEASE_AFTER_S:
+            self.release()
 
     def write_duty(self, fan, percent):
+        self._require_write_access()
         try:
             pct = float(percent)
         except (TypeError, ValueError):
             raise FanBackendError(f"invalid duty {percent!r}") from None
         fan_index = int(fan)
-        address = self.EC_PWM_WRITE.get(fan_index)
+        address = self._map.pwm_write.get(fan_index)
         if address is None:
             raise FanBackendError(f"unsupported fan {fan!r}")
         percent = max(0, min(MAX_DUTY_PERCENT, int(round(pct))))
-        raw = round(percent * self.PWM_MAX / MAX_DUTY_PERCENT)
         with self._lock:
             self.lock()
-            self._transport.write(address, raw)
             self._duties[fan_index] = percent
+            self._commit_duties()
+            self._last_watchdog = time.monotonic()
+            self._start_hold_thread()
 
     def read_duty(self, fan):
-        address = self.EC_PWM_WRITE.get(int(fan))
-        if address is None:
-            return 0
         with self._lock:
-            raw = self._transport.read(address)
-        return int(round(raw * MAX_DUTY_PERCENT / self.PWM_MAX))
+            # The Uniwill EC does not expose a stable PWM echo; reading the
+            # write-only registers makes the control loop hunt and re-write
+            # every tick. Report the last duty we commanded, as the tuxedo_io
+            # and windows_ec backends do.
+            try:
+                index = int(fan)
+            except (TypeError, ValueError):
+                return 0
+            return int(self._duties.get(index, 0))
+
+    def ping(self):
+        with self._lock:
+            if not self._can_write:
+                return
+            if self._manual:
+                # A ping is the controller saying it is still here and still
+                # wants manual control, so it must refresh the watchdog stamp
+                # whether or not the EC needs re-committing. Gating the refresh
+                # on the hold interval let a settled duty age out: the hold
+                # loop keeps _last_hold fresh, so the guard stayed false and the
+                # EC was handed back to firmware while the daemon was healthy.
+                self._last_watchdog = time.monotonic()
+                if time.monotonic() - self._last_hold >= UNIWILL_HOLD_INTERVAL:
+                    self._commit_duties()
+            self._start_hold_thread()
 
     def read_temp(self):
         with self._lock:
-            value = self._transport.read(self.EC_CPU_TEMP)
+            value = self._transport.read(self._map.cpu_temp)
         return float(value) if 0 < value <= 150 else None
 
     def read_temp2(self):
         with self._lock:
-            value = self._transport.read(self.EC_GPU_TEMP)
+            value = self._transport.read(self._map.gpu_temp)
         return float(value) if 0 < value <= 150 else None
 
     def read_rpm(self, fan):
-        address = self.EC_FAN_RPM.get(int(fan))
+        address = self._map.fan_rpm.get(int(fan))
         if address is None:
             return None
         with self._lock:
@@ -921,6 +1123,7 @@ class WindowsWmiBackend(FanBackend):
         return rpm if 0 < rpm < 30000 else None
 
     def close(self):
+        self._stop_hold_thread()
         with self._lock:
             if self._transport is not None:
                 self._transport.close()
@@ -1082,4 +1285,3 @@ def migrate_config(data):
         data["named_curves"] = {k: _migrate_curve(v) for k, v in named.items()}
 
     return data
-

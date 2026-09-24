@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Dialog } from "./ui";
 import { act, useConfig } from "../stores/configStore";
+import { useConnection } from "../stores/connectionStore";
 import { useUI } from "../stores/uiStore";
 import { useDisabled } from "../pages/shared";
 const routes = [
@@ -19,6 +20,8 @@ export default function CommandPalette() {
     config = useConfig((s) => s.config),
     [query, setQuery] = useState(""),
     navigate = useNavigate(),
+    caps = useConnection((s) => s.capabilities),
+    manualFloor = caps?.manual_min_duty ?? 0,
     disabled = useDisabled();
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -37,7 +40,7 @@ export default function CommandPalette() {
       ) {
         e.preventDefault();
         const target = Math.max(
-          0,
+          manualFloor,
           Math.min(
             100,
             (config.fans.fan1.control.target || 0) + (e.key === "]" ? 5 : -5),
@@ -48,7 +51,7 @@ export default function CommandPalette() {
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [config, disabled]);
+  }, [config, disabled, manualFloor]);
   if (!open) return null;
   const commands = [
     ...routes.map((page) => ({

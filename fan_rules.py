@@ -113,6 +113,11 @@ def local_now(timezone="local"):
         return datetime.datetime.now()
 
 
+def _local_zone():
+    """The machine's own timezone, for rule windows that carry no zone."""
+    return datetime.datetime.now().astimezone().tzinfo
+
+
 def rule_triggered(rule, context, now):
     """Pure trigger test. Returns (matched, unavailable_ref or None)."""
     trigger = rule.get("trigger") or {}
@@ -126,7 +131,8 @@ def rule_triggered(rule, context, now):
             return False, trigger.get("sensor")
         return (value > threshold) if ttype == "temp_above" else (value < threshold), None
     if ttype == "rpm_below":
-        rpm = (context.get("rpm") or {}).get(str(trigger.get("fan")))
+        fan = _canonical_fan(trigger.get("fan"))
+        rpm = (context.get("rpm") or {}).get(fan) if fan else None
         threshold = trigger.get("value")
         if rpm is None or not isinstance(threshold, (int, float)) or isinstance(threshold, bool):
             return False, trigger.get("fan")
@@ -137,23 +143,19 @@ def rule_triggered(rule, context, now):
             return False, None
         if not trigger.get("start") or not trigger.get("end"):
             return False, None
-        tz = trigger.get("timezone", "local")
-        moment = now
-        if tz != "local":
+        tz = trigger.get("timezone") or "local"
+        moment = now if now is not None else local_now()
+        if tz == "local":
+            # A window without a zone means the machine's local wall clock, but
+            # the caller's clock may be in another zone (schedule.timezone).
+            moment = moment.astimezone(_local_zone())
+        else:
             try:
                 from zoneinfo import ZoneInfo
 
-                zone = ZoneInfo(tz)
-                if moment is None:
-                    moment = local_now(tz)
-                elif moment.tzinfo is None:
-                    moment = moment.replace(tzinfo=zone)
-                else:
-                    moment = moment.astimezone(zone)
-            except Exception:  # noqa: BLE001 - bad zone falls back to given time
-                moment = now if now is not None else local_now()
-        if moment is None:
-            moment = local_now()
+                moment = moment.astimezone(ZoneInfo(tz))
+            except Exception:  # noqa: BLE001 - unknown zone: fall back to local, like local_now()
+                moment = moment.astimezone(_local_zone())
         return _in_time_window(moment, days, trigger["start"], trigger["end"]), None
     if ttype == "on_startup":
         return True, None
@@ -426,7 +428,7 @@ def evaluate_schedule(schedule, now=None):
 
 def validate_rule_payload(rule):
     """Structural validation for rules.set. Raises ValueError with a message."""
-    from fan_policy import ACTION_TYPES, PROFILES, TRIGGER_TYPES, _valid_hhmm
+    from fan_policy import ACTION_TYPES, PROFILES, TRIGGER_TYPES, _canonical_hhmm
 
     if not isinstance(rule, dict):
         raise ValueError("rule must be an object")
@@ -457,11 +459,25 @@ def validate_rule_payload(rule):
         if _canonical_fan(trigger.get("fan")) is None or not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or not 0 <= value <= 20000:
             raise ValueError("RPM triggers require a valid fan and threshold 0-20000")
     if trigger["type"] == "time_range":
-        if not _valid_hhmm(trigger.get("start")) or not _valid_hhmm(trigger.get("end")):
+        start = _canonical_hhmm(trigger.get("start"))
+        end = _canonical_hhmm(trigger.get("end"))
+        if start is None or end is None:
             raise ValueError("time triggers require start/end in HH:MM")
+        if start == end:
+            # The window test is start <= minute < end, so an equal pair is an
+            # empty window: the rule would be accepted and never fire.
+            raise ValueError("time triggers require start and end to differ")
         days = trigger.get("days")
         if not isinstance(days, list) or not days or not all(d in WEEKDAYS for d in days):
             raise ValueError("time triggers require valid weekdays")
+        timezone = trigger.get("timezone") or "local"
+        if timezone != "local":
+            try:
+                from zoneinfo import ZoneInfo
+
+                ZoneInfo(timezone)
+            except Exception as exc:  # noqa: BLE001 - unknown zone would silently never match
+                raise ValueError("time trigger timezone must be a valid IANA zone or local") from exc
     if action["type"] == "set_profile" and action.get("profile") not in PROFILES:
         raise ValueError("unknown rule profile")
     if action["type"] == "set_mode" and action.get("mode") not in ("auto", "manual", "released"):

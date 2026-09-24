@@ -20,8 +20,8 @@ Fan Control provides automatic temperature curves, direct manual control,
 live CPU/GPU telemetry, dual-axis history graphs, and a native desktop
 window. The dashboard runs as a native desktop application (GTK4 + WebKitGTK 6
 on Linux, Edge WebView2 / pywebview on Windows) communicating with the daemon
-over a local control channel (Unix socket on Linux; loopback-only TCP on
-Windows when the Python build does not provide `AF_UNIX`); it does not require
+over a local control channel (Unix socket on Linux; the named pipe
+`\\.\pipe\fan-control-rpc` on Windows); it does not require
 external cloud services.
 
 ## Features
@@ -90,16 +90,34 @@ Fan Control treats thermal control as a safety-critical path:
   cap is configured.
 - After three invalid temperature readings, the daemon returns control to the
   system firmware until valid telemetry returns.
+- The consent gate: firmware also owns the fans at the start of every daemon
+  session. A saved `manual` or `curve` mode is deliberately not applied on its
+  own after a restart, so the EC stays on the firmware's curve until a mode is
+  set again in that session. `live_snapshot.control_engaged` reports whether
+  this session has taken control, and `live_snapshot.consent_pending` is the
+  loop's own suppression predicate: true exactly while configured duties are
+  being skipped for want of consent, false as soon as a rule or schedule drives
+  the fans instead. The dashboard notice and the `fan-ctl status` hint both
+  report that predicate verbatim, so neither can claim firmware control while
+  your automation is the one running the fans — a duty that does not match the
+  configured mode is the gate, not a bug.
 - On the `clevo_acpi` backend, the kernel-side watchdog independently releases
   to firmware auto if the controlling process stops renewing a manual override.
+- On the Windows backends (`windows_ec`, `windows_wmi`) the watchdog lives in
+  the daemon: ten seconds without either a duty commit or a keep-alive ping
+  while manual control is asserted releases the EC to firmware auto. The
+  controller pings on every tick that has nothing new to write, so a settled
+  target stays under manual control. A hard process kill cannot run that
+  release, which is why the Windows task installer clears the manual bit
+  explicitly on stop and uninstall.
 - The background daemon (`fan-daemon`) is the sole root/Administrator owner of
   the EC interface and runs continuously.
 - The dashboard window runs unprivileged as the desktop user. On Linux, WebKit
   never runs as root; it communicates with `fan-daemon` over a local Unix socket
   restricted to the `fan-control` group (`0660 root:fan-control`). On Windows,
   the dashboard serves the bundled UI over a loopback-only HTTP bridge bound to
-  `127.0.0.1` and talks to the elevated daemon over the loopback control
-  channel published in `%PROGRAMDATA%\fan-control\run`.
+  `127.0.0.1` and talks to the elevated daemon over the local control channel
+  published in `%PROGRAMDATA%\fan-control\run`.
 - Safety-critical policy lives in Python (`fan_policy.py`), not in JavaScript.
 > [!CAUTION]
 > Confirm the reported temperatures and physical fan response on your exact
@@ -110,13 +128,22 @@ Fan Control treats thermal control as a safety-critical path:
 
 ### Package installation
 
-Published packages are available from [GitHub Releases](https://github.com/vindeckyy/fan-control/releases/latest). This working tree contains the unreleased v2 implementation. For a locally built v2 Debian package:
+[GitHub Releases](https://github.com/vindeckyy/fan-control/releases/latest)
+ships the Linux AppImage, the Windows executables, and the source tarball; no
+distribution package is published yet. Debian packaging lives in
+`packaging/debian/` for anyone building a `.deb` from a release tarball, and
+`sudo make install` installs from source into `/usr/local` (it needs Node.js to
+rebuild the dashboard bundle).
+
+Add your user to the `fan-control` group afterwards:
 
 ```bash
-sudo dpkg -i fan-control_2.0.1-1_amd64.deb
 sudo usermod -aG fan-control $USER
-sudo systemctl enable --now fan-daemon
 ```
+
+`fan-daemon` is enabled and started on install (debhelper's systemd helpers in a
+`.deb`, the shipped unit otherwise); the group change is what lets your user talk
+to it, and it takes effect at your next login.
 
 ### Prebuilt release binaries
 
@@ -139,8 +166,22 @@ Each [release](https://github.com/vindeckyy/fan-control/releases/latest) ships:
   ./fan-control-2.0.1-x86_64.AppImage ctl status --json
   ```
 
-- `SHA256SUMS.txt` lists the checksum of every attached asset; GitHub also
-  provides source archives for the tag.
+  An AppImage cannot create system groups, so the dashboard needs the group
+  the packaged builds ship as a `sysusers.d` file, and a session restart after
+  joining it:
+
+  ```bash
+  sudo groupadd --system fan-control
+  sudo usermod -aG fan-control "$USER"
+  ```
+
+  Until then the daemon still runs, but the dashboard reports a permission
+  error naming the group instead of connecting.
+
+- `SHA256SUMS.txt` lists the checksum of every attached asset, including
+  `fan-control-<version>.tar.gz`, the tree `make dist` archives from the tag
+  that `packaging/fan-control.spec` builds from. GitHub also provides its own
+  source archives for the tag.
 
 ### From source
 
@@ -176,7 +217,14 @@ journalctl -u fan-daemon -n 50 --no-pager
 
 ### Windows setup & usage
 
-On Windows 10/11, Python 3.10+ is supported. IPC uses a loopback-only TCP control channel with the port published under `%PROGRAMDATA%\fan-control\run\control.sock`; on Python builds that provide `AF_UNIX`, a Unix-domain socket is used instead.
+On Windows 10/11, Python 3.10+ is supported. IPC uses the named pipe
+`\\.\pipe\fan-control-rpc`, whose name is published in
+`%PROGRAMDATA%\fan-control\run\control.sock` (the default name is recorded as the
+literal `pipe`; a daemon started with `--pipe-name` publishes that name instead,
+so clients given only the run directory still find it).
+A loopback-only TCP socket is used only when the Python build exposes neither
+`AF_UNIX` nor named pipes, and it carries no extra authentication, so any local
+process can reach the daemon exactly as the unprivileged dashboard does.
 
 #### Windows Executables (.exe)
 Native 64-bit Windows PE executables are provided:
@@ -256,13 +304,13 @@ continues managing the embedded controller.
 Preview without root or compatible hardware:
 
 ```bash
-FAN_CONTROL_CONFIG=/tmp/fan-control-demo.json python3 fan-gui.py --demo
+python3 fan-gui.py --demo
 ```
 
 Headless snapshot for CI and scripts:
 
 ```bash
-FAN_CONTROL_CONFIG=/tmp/fan-control-demo.json python3 fan-gui.py --demo --headless-smoke
+python3 fan-gui.py --demo --headless-smoke
 ```
 
 Display-only tray (never locks the EC; profile changes route over the socket):
@@ -331,15 +379,15 @@ for the schema and migration contract.
 | Key | Default | Purpose |
 | --- | ---: | --- |
 | `profile` | `balanced` | Active automatic curve |
-| `mode` | `manual` | `manual`, `curve`, or `released` |
+| `mode` | `released` | `manual`, `curve`, or `released` |
 | `curve` | built-in | Shared `[temperature, duty]` points |
 | `curve_cpu` / `curve_gpu` | none | Independent curves when `linked` is false |
 | `max_duty` | `100` | Normal-operation noise cap, as a percentage |
-| `hysteresis` | `5` | Minimum duty change before curve updates |
+| `hysteresis` | `5` | Minimum duty change before curve updates (explicit setpoints — fan tests and rule `set_duty` — are always written) |
 | `critical_temp` | `95` | Temperature that forces maximum safe duty |
 | `linked` | `true` | Drive both fans from the same curve/target |
 | `named_curves` | `{}` | Saved custom curves |
-| `cpu_sensor` / `gpu_sensor` | hottest defaults | Pinned hwmon/WMI identity `{name, label}` |
+| `cpu_sensor` / `gpu_sensor` | hottest defaults | Pinned sensor id from `sensors.list` (`hwmon:k10temp:…:temp1`, `ec:temp1`, `nvidia:00000000:01:00.0`); a legacy `{name, label}` pin is still accepted |
 | `theme` | `dark` | `dark` or `light` |
 | `alerts.desktop` | `false` | Desktop notifications at critical temperature |
 
@@ -374,12 +422,14 @@ backend ┼──── tuxedo_io ioctls ─────────┤  ◄─�
 ```
 
 - `fan_backend.py`: hardware backends (Linux `tuxedo_io` / `clevo_acpi`, Windows `windows_ec` direct port I/O / `windows_wmi` Uniwill EC over ACPI WMI, and cross-platform `demo`).
+- `fan_ec_maps.py`: per-barebone EC register maps. Manual writes are refused unless the chassis barebone ID is present, so an unverified model stays read-only on firmware automatic control.
 - `fan_policy.py`: versioned configuration, migration, validation, curve math, and cross-platform sensor discovery.
 - `fan_engine.py` and `fan_rules.py`: pure control decisions, rules, and schedules.
 - `fan_history.py`: SQLite persistence, query aggregation, and memory fallback.
 - `fan_controller.py`: controller logic and JSON-RPC dispatch methods.
-- `fan_rpc.py`: JSON-RPC server and client (Unix socket on Linux, loopback TCP fallback on Windows).
+- `fan_rpc.py`: JSON-RPC server and client (Unix socket on Linux, named pipe on Windows, loopback TCP as a last-resort fallback).
 - `fan_diagnostics.py`: system and hardware diagnostics for Linux and Windows.
+- `fan_alerts.py` and `fan_hostops.py`: the shared alert loop (critical temperature, rule and schedule overlays) and the host operations both shells use (clipboard, file dialogs, notification delivery, diagnostic export).
 - `fan_gtk.py`: unprivileged GTK4 + WebKitGTK 6 workspace and tray for Linux.
 - `fan_windows_gui.py`: native unprivileged desktop workspace (Edge WebView2 / pywebview) and tray (`pystray`) for Windows.
 - `fan-gui.py`: GUI entry point (`--demo`, `--tray`, `--headless-smoke`) dispatching to Linux GTK or Windows native runner.
@@ -424,8 +474,9 @@ fails with an actionable error instead of silently ignoring writes.
 ### Daemon is not reachable
 
 - Linux: `systemctl status fan-daemon`
-- Windows: the control port is published in
-  `%PROGRAMDATA%\fan-control\run\control.sock`; the scheduled task
+- Windows: the control channel is published in
+  `%PROGRAMDATA%\fan-control\run\control.sock` (the named pipe
+  `\\.\pipe\fan-control-rpc`); the scheduled task
   `FanControlDaemon` should be running. Start it with
   `schtasks /run /tn FanControlDaemon` from an elevated prompt, or reinstall
   the service.
@@ -443,15 +494,30 @@ without hardware or Administrator access.
 nvidia-smi --query-gpu=index,temperature.gpu,name --format=csv,noheader,nounits
 ```
 
+### History stopped being written
+
+`diagnostics.snapshot` reports history health under its `history` key
+(`degraded`, `error`, `quarantined`). If the SQLite
+file cannot be read (power loss, disk fault, manual edit), the store keeps the
+last 2000 samples in memory, retries, and after three failed probes moves the
+file aside as `history.corrupt-<timestamp>.db` and rebuilds a fresh database, so
+recording resumes by itself. The quarantined file is kept for inspection;
+delete it once you no longer need it. `history.persist=false` disables disk
+history entirely.
+
+Timezone values in schedules and rule time windows are IANA names (`local` is
+the default). Windows has no system zone database, so install `tzdata`
+(`pip install -r requirements-windows.txt`) to use names other than `local`.
+
 ## Development
 
 Linux:
 
 ```bash
-python3 -m py_compile fan_backend.py fan_policy.py fan_runtime.py fan_controller.py fan-daemon.py fan-gui.py fan-ctl.py test_fan_control.py
+python3 -m py_compile fan_*.py fan-*.py test_*.py
 python3 -m unittest -v
 cd ui && npm ci && npm test && npm run build
-FAN_CONTROL_CONFIG=/tmp/fan-control-demo.json python3 fan-gui.py --demo
+python3 fan-gui.py --demo
 ```
 
 Windows (PowerShell):
@@ -459,7 +525,7 @@ Windows (PowerShell):
 ```powershell
 python -m unittest -v
 python fan-gui.py --demo --headless-smoke
-pyinstaller --clean -y packaging\windows\fan-control-pyinstaller.spec
+python -m PyInstaller --clean -y packaging\windows\fan-control-pyinstaller.spec
 ```
 
 The full Python suite runs on Windows without elevated access; hardware tests
@@ -486,6 +552,15 @@ explains individual writes and exports a report.
 `Ctrl+K` opens page and control commands. In Manual mode, `[` and `]` adjust
 the first fan target in 5% steps, following the configured legacy linking.
 Curve points support arrow keys and Delete as well as pointer dragging.
+
+Manual targets are floored at 15%. Lower values, including 0% from an older
+client or a hand-edited config, are lifted before the EC sees them; the
+workspace slider and `fan-ctl set` clamp to the floor that `capabilities`
+publishes as `manual_min_duty`. The floor bounds the *target*, not the duty:
+it is applied before `max_duty` scaling, so a fan capped at 50% runs at 8% for
+a floored 15% target. Curve mode and rule `set_duty` overrides are not floored
+— a curve may stop the fan at low temperature (bounded by `min_duty` /
+`max_duty`) and a rule overlay is an explicit operator decision.
 
 ```bash
 fan-ctl capabilities --json
@@ -533,7 +608,7 @@ python fan-gui.py --demo --headless-smoke
 The acceptance harness uses isolated simulated hardware and produces
 screenshots under `docs/images/v2`. It is not the application's runtime
 transport. The native application continues to use the local control channel
-(Unix socket on Linux, loopback TCP on Windows).
+(Unix socket on Linux, named pipe on Windows).
 
 ![Overview with simulated telemetry](docs/images/v2/overview-dark.png)
 ![Curve Studio in light mode](docs/images/v2/curves-light.png)

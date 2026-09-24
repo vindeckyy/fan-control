@@ -9,6 +9,7 @@ import {
   DutyBar,
 } from "../components/ui";
 import { mutate, useConfig } from "../stores/configStore";
+import { useConnection } from "../stores/connectionStore";
 import { useLive } from "../stores/liveStore";
 import { tell } from "../stores/uiStore";
 import { Feature, NumberField, useDisabled, useResource } from "./shared";
@@ -17,6 +18,8 @@ function FanEditor({ id, fan }: { id: FanId; fan: Fan }) {
     [testing, setTesting] = useState(false);
   const config = useConfig((s) => s.config)!,
     live = useLive((s) => s.live),
+    caps = useConnection((s) => s.capabilities),
+    manualFloor = caps?.manual_min_duty ?? 0,
     disabled = useDisabled();
   const traces = useResource(client.decisions, [], 2000),
     trace = traces.data?.decisions.filter((d) => d.fan_id === id).at(-1);
@@ -84,8 +87,13 @@ function FanEditor({ id, fan }: { id: FanId; fan: Fan }) {
           )}
           {draft.control.type === "manual" && (
             <Slider
-              label="Manual target"
-              value={draft.control.target || 0}
+              label={
+                manualFloor > 0
+                  ? `Manual target (min ${manualFloor}%)`
+                  : "Manual target"
+              }
+              value={Math.max(draft.control.target || 0, manualFloor)}
+              min={manualFloor}
               onChange={(target) =>
                 change({ control: { ...draft.control, target } })
               }

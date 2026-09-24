@@ -15,6 +15,7 @@ Package: fan-control
 Architecture: any
 Depends: ${misc:Depends},
          ${python3:Depends},
+         adduser,
          gir1.2-gtk-4.0,
          gir1.2-soup-3.0,
          gir1.2-webkit-6.0,

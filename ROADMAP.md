@@ -24,9 +24,12 @@ scheduled-task service installer, and two hardware backends:
 - `windows_ec` drives the EC directly through ports 0x62/0x66 when an
   InpOut32/64 or WinRing0 helper DLL is present.
 
-Unprivileged clients use the same RPC protocol over a loopback port published
-in `%PROGRAMDATA%\fan-control\run` because official CPython Windows builds do
-not expose `AF_UNIX`.
+Unprivileged clients use the same RPC protocol over the named pipe
+`\\.\pipe\fan-control-rpc`, because official CPython Windows builds do not
+expose `AF_UNIX`; the run directory names the endpoint it bound, so a client
+given only `%PROGRAMDATA%\fan-control\run` reaches a daemon started with
+`--pipe-name`. Loopback TCP remains only as a fallback for Python builds with
+neither `AF_UNIX` nor named pipes.
 
 ## Deferred
 

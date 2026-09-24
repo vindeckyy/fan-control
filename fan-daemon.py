@@ -60,10 +60,51 @@ def _tick_loop(controller, stopped, interval, label="fan daemon"):
             print(f"{label}: too many consecutive tick failures; exiting", flush=True)
             break
         yield decision
+        # Sleep in slices so a shutdown request ends the loop promptly: Windows
+        # kills a console process a few seconds after CTRL_CLOSE_EVENT, and a
+        # single long sleep would be cut off before the EC is released.
+        deadline = time.monotonic() + interval
         try:
-            time.sleep(interval)
+            while not stopped() and time.monotonic() < deadline:
+                time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
         except (OSError, OverflowError):
             break
+
+
+def _install_windows_ctrl_handler(stop_callback):
+    """Install a Win32 console ctrl handler; returns True when installed.
+
+    ``signal.SIGTERM``/``SIGINT`` do not fire when the console window is
+    closed or the session logs off. ``CTRL_CLOSE_EVENT`` /
+    ``CTRL_LOGOFF_EVENT`` / ``CTRL_SHUTDOWN_EVENT`` must run the same
+    graceful path (backend.release()) as SIGTERM.
+    """
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    import ctypes.wintypes
+    kernel32 = ctypes.windll.kernel32
+    handler_routine = ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.DWORD)
+
+    def _routine(event_type):
+        if event_type in (0, 1):
+            # CTRL_C_EVENT / CTRL_BREAK_EVENT: Python's own SIGINT/SIGBREAK
+            # handling owns these; claiming them would suppress it.
+            return False
+        stop_callback()
+        # CTRL_CLOSE_EVENT / CTRL_LOGOFF_EVENT / CTRL_SHUTDOWN_EVENT: returning
+        # FALSE here lets Windows terminate the process as soon as this handler
+        # returns, so the main thread never reaches the finally block that
+        # releases the EC - leaving it in manual mode at the last duty.
+        return True
+
+    handler = handler_routine(_routine)
+    if not kernel32.SetConsoleCtrlHandler(handler, True):
+        return False
+    # Stash on the function object to prevent garbage collection of the
+    # trampoline; ctypes does not keep the callback alive by itself.
+    _install_windows_ctrl_handler._handler = handler
+    return True
 
 
 def run(args):
@@ -95,6 +136,11 @@ def run(args):
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
+        try:
+            if _install_windows_ctrl_handler(stop):
+                print("fan daemon: Windows console ctrl handler installed", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"fan daemon: ctrl handler install failed: {exc}", file=sys.stderr, flush=True)
 
         print(f"fan daemon: backend=demo, interval={args.interval}s (dry-run)", flush=True)
         try:
@@ -115,7 +161,13 @@ def run(args):
     server = None
     controller = None
     try:
-        backend = detect_backend(args.backend, args.device)
+        if args.backend == "demo":
+            # No EC on this machine (installer falls back to demo so the UI
+            # stays functional): serve RPC with simulated hardware instead
+            # of crash-looping.
+            backend = DemoBackend()
+        else:
+            backend = detect_backend(args.backend, args.device)
         controller = FanController(
             backend=backend,
             config_path=args.config,
@@ -123,7 +175,7 @@ def run(args):
             fan_limit=args.fans,
             data_dir=data_dir,
         )
-        server = RpcServer(controller, rdir / "control.sock")
+        server = RpcServer(controller, rdir / "control.sock", pipe_name=args.pipe_name)
         server.start()
 
         stopped = False
@@ -143,6 +195,11 @@ def run(args):
         signal.signal(signal.SIGINT, stop)
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, reload)
+        try:
+            if _install_windows_ctrl_handler(stop):
+                print("fan daemon: Windows console ctrl handler installed", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"fan daemon: ctrl handler install failed: {exc}", file=sys.stderr, flush=True)
 
         print(
             f"fan daemon: backend={backend.name}, socket={server.socket_path}, interval={args.interval}s",
@@ -178,14 +235,28 @@ def main():
     parser.add_argument("--device", help="tuxedo_io device path (or set FAN_CONTROL_DEVICE)")
     parser.add_argument(
         "--backend",
-        choices=("auto", "tuxedo_io", "clevo_acpi", "windows_ec", "windows_wmi"),
-        default="auto",
+        choices=("auto", "tuxedo_io", "clevo_acpi", "windows_ec", "windows_wmi", "demo"),
+        default=None,
+        help="force a backend (or set FAN_CONTROL_BACKEND); auto detects hardware; "
+             "demo serves RPC with simulated hardware",
     )
     parser.add_argument("--fans", type=int, choices=(1, 2, 3), default=2)
-    parser.add_argument("--dry-run", action="store_true", help="print decisions without opening the EC device")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print decisions without opening the EC device (foreground only; "
+             "it does not serve RPC -- use --backend demo for that)",
+    )
     parser.add_argument("--diagnose", action="store_true", help="print system state and exit (no EC access)")
     parser.add_argument("--runtime-dir", help="override runtime directory")
     parser.add_argument("--data-dir", help="override data directory (history database location)")
+    parser.add_argument(
+        "--pipe-name",
+        help="override the Windows named-pipe name (tests and diagnostics; "
+             "only used on the named-pipe transport -- Windows builds without "
+             "AF_UNIX -- and published in the control file so clients need "
+             "not be told it)",
+    )
     args = parser.parse_args()
 
     if args.diagnose:

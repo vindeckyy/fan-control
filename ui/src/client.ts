@@ -80,6 +80,16 @@ export type Live = Partial<Snapshot> & {
   effective_profile: string;
   configured_mode: string;
   configured_profile: string;
+  /** False while firmware still owns the fans: the saved mode is not applied. */
+  control_engaged: boolean;
+  /** The daemon's own suppression predicate: true exactly while configured
+   * duties are being skipped because this session has not engaged control and
+   * no rule or schedule is driving either. */
+  consent_pending: boolean;
+  /** True while the daemon has released the EC - the startup consent gate, a
+   * release rule, or a missing-sensor fault - and re-locks before its next
+   * write. Read consent_pending / policy_source for the reason. */
+  ec_released: boolean;
   policy_source: string;
   active_rules: string[];
   backend_state: string;
@@ -94,6 +104,8 @@ export type Capabilities = {
   features: string[];
   backend: string;
   fan_count: number;
+  /** Lowest duty manual mode applies; clamp manual input against this. */
+  manual_min_duty: number;
   demo: boolean;
 };
 export type Mutation = {

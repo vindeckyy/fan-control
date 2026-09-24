@@ -23,7 +23,9 @@ import datetime
 
 import fan_rules
 from fan_policy import (
+    DEFAULT_CRITICAL_TEMP,
     FAULT_MISS_THRESHOLD,
+    MANUAL_MIN_DUTY,
     PROFILES,
     SAFE_MAX_DUTY,
     _valid_temp,
@@ -84,14 +86,15 @@ def _curve_temp(curve, fan_side, context, warnings):
 
 def _manual_scaled_target(target, cap):
     if isinstance(target, bool):
-        return 0
+        return round(MANUAL_MIN_DUTY * cap / 100)
     try:
         value = float(target)
     except (TypeError, ValueError, OverflowError):
-        return 0
+        return round(MANUAL_MIN_DUTY * cap / 100)
     if value != value or value in (float("inf"), float("-inf")):
-        return 0
-    return round(max(0.0, min(100.0, value)) * cap / 100)
+        return round(MANUAL_MIN_DUTY * cap / 100)
+    value = max(MANUAL_MIN_DUTY, min(100.0, value))
+    return round(value * cap / 100)
 
 
 def _fan_bounds(cfg):
@@ -109,6 +112,18 @@ def _fan_bounds(cfg):
     if isinstance(max_raw, bool):
         max_duty = 100
     return max(0, min(100, min_duty)), max(0, min(100, max_duty))
+
+
+def _configured_source_temp(control, ctype, curves, fan, context):
+    """Temperature of the sensor a fan's configured control follows, or None.
+
+    Only a ``curve`` control has a per-fan source; linked and profile fans
+    follow cpu/gpu, which the global critical flag already covers.
+    """
+    if ctype != "curve":
+        return None
+    curve_cfg = curves.get(control.get("curve_ref")) or {}
+    return _curve_temp(curve_cfg, "cpu" if fan == 1 else "gpu", context, [])
 
 
 def _active_override(overrides, fan_id, now_ts):
@@ -144,7 +159,7 @@ def evaluate(config, context, runtime):
         startup=bool(runtime.get("startup")),
     )
 
-    configured_mode = config.get("mode") if config.get("mode") in ("auto", "manual", "released") else "manual"
+    configured_mode = config.get("mode") if config.get("mode") in ("auto", "manual", "released") else "released"
     configured_profile = config.get("profile") if config.get("profile") in VALID_PROFILES else "balanced"
 
     overlay = rule_result["overlay"]
@@ -167,7 +182,7 @@ def evaluate(config, context, runtime):
 
     critical = (
         control_temp is not None
-        and control_temp >= safety.get("critical_temp", 95)
+        and control_temp >= safety.get("critical_temp", DEFAULT_CRITICAL_TEMP)
         and configured_mode != "released"
     )
 
@@ -205,24 +220,37 @@ def evaluate(config, context, runtime):
         "gpu_temp": gpu_temp,
     }
 
-    if configured_mode == "released" or (effective_mode == "released" and not critical):
+    fans_present = [int(f) for f in context.get("fans_present") or ()]
+    release_mode = configured_mode == "released" or (effective_mode == "released" and not critical)
+    if release_mode:
         result["effective_mode"] = "released"
         if configured_mode != "released":
             result["action"] = "release"
-        return result
+        # A fan-test override is an explicit duty request and must still apply
+        # while the firmware is in control: the per-fan loop is the only place
+        # that honours it, so fall through when one is active. The loop writes
+        # only those fans, and its final action line turns "release" into
+        # "write" because a duty was produced.
+        if not any(
+            _active_override(overrides, f"fan{fan}", now_ts) is not None for fan in fans_present
+        ):
+            return result
 
     if missing_temp and effective_mode == "auto":
         if firmware_fallback and missing_count >= FAULT_MISS_THRESHOLD:
             result["action"] = "release"
         result["missing_temp"] = True
         return result
-    fans_present = [int(f) for f in context.get("fans_present") or ()]
     profile_points = None
 
     for fan in fans_present:
         fan_id = f"fan{fan}"
         cfg = fans_cfg.get(fan_id) or {}
         if cfg.get("enabled") is False and not critical:
+            continue
+        if release_mode and _active_override(overrides, fan_id, now_ts) is None:
+            # Firmware owns this fan while the mode is released: only an
+            # explicit override is written.
             continue
         control = cfg.get("control") or {}
         ctype = control.get("type", "linked")
@@ -263,6 +291,7 @@ def evaluate(config, context, runtime):
                     raw_duty = 0
                 duty = max(0, min(SAFE_MAX_DUTY, int(round(raw_duty))))
                 trace["sensor_id"] = "override"
+                trace["explicit"] = True
             elif fan_id in duties_overlay or str(fan) in duties_overlay:
                 overlay_duty = duties_overlay.get(fan_id, duties_overlay.get(str(fan)))
                 try:
@@ -271,6 +300,7 @@ def evaluate(config, context, runtime):
                     raw_overlay = 0
                 duty = max(0, min(SAFE_MAX_DUTY, int(round(raw_overlay))))
                 trace["sensor_id"] = f"rule:{policy_source}"
+                trace["explicit"] = True
             elif effective_mode == "manual":
                 target = control.get("target", 0)
                 duty = _manual_scaled_target(target, cap)
@@ -318,7 +348,7 @@ def evaluate(config, context, runtime):
                             f"{fan_id}: no trustworthy temperature source; no write"
                         )
                         continue  # no trustworthy source for this fan: no write
-                    requested = target_duty(temp, points, max_duty=cap, critical_temp=safety.get("critical_temp", 95))
+                    requested = target_duty(temp, points, max_duty=cap, critical_temp=safety.get("critical_temp", DEFAULT_CRITICAL_TEMP))
                     trace["requested_duty"] = int(requested)
                     duty = int(requested)
 
@@ -326,17 +356,39 @@ def evaluate(config, context, runtime):
             continue
         if trace["requested_duty"] is None:
             trace["requested_duty"] = int(duty)
+        # Critical is a per-fan decision. A fan driven by its own curve (an
+        # NVMe or chipset sensor, or a pinned side) must reach full duty when
+        # *its* source crosses critical_temp, not only when the hottest CPU/GPU
+        # reading does; otherwise the noise cap re-clamped the 100% that
+        # target_duty had already returned for that source.
+        source_temp = trace["source_temp"]
+        if source_temp is None:
+            # The override/rule/manual branches above never read a temperature,
+            # so resolve the fan's *configured* source here: a persistent rule's
+            # set_duty must not hold a fan at a low duty while its own sensor
+            # sits at critical_temp. (linked/profile fans follow cpu/gpu, which
+            # the global critical flag already covers.)
+            source_temp = _configured_source_temp(control, ctype, curves, fan, context)
+        fan_critical = critical or (
+            source_temp is not None
+            and _valid_temp(source_temp)
+            and source_temp >= safety.get("critical_temp", DEFAULT_CRITICAL_TEMP)
+        )
         min_duty, max_duty = _fan_bounds(cfg)
         bounded = max(min_duty, min(max_duty, int(duty)))
-        if not critical:
+        if not fan_critical:
             bounded = min(bounded, cap, SAFE_MAX_DUTY)
         trace["bounded_duty"] = bounded
-        final = SAFE_MAX_DUTY if critical else bounded
+        trace["safety_override"] = fan_critical
+        final = SAFE_MAX_DUTY if fan_critical else bounded
         trace["final_duty"] = final
         result["duties"][fan] = final
 
         previous = trace["previous_duty"]
-        if critical or abs(previous - final) >= hysteresis:
+        # An explicit setpoint (a fan-test override or a rule's set_duty) is a
+        # direct instruction, not a curve's noisy output: hysteresis must not
+        # swallow it, or the caller sees "ok" while the duty never changes.
+        if fan_critical or trace.get("explicit") or abs(previous - final) >= hysteresis:
             result["writes"][fan] = final
         else:
             trace["write_suppressed_reason"] = "hysteresis"

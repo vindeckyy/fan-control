@@ -30,6 +30,16 @@
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+      <security>
+        <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+          <!-- GUI stays unprivileged; the daemon requests elevation separately
+               via ShellExecute "runas" from fan_windows_gui.py, or runs
+               elevated via the installer's Scheduled Task. -->
+          <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+        </requestedPrivileges>
+      </security>
+    </trustInfo>
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>

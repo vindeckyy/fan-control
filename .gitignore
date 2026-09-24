@@ -7,5 +7,11 @@ ui/node_modules/
 *.old/
 dist/
 build/
+fan-control-*.tar.gz
+# The committed dashboard bundle under ui/dist/ is tracked; only the
+# PyInstaller output in ./dist is ignored.
+!ui/dist/
+!ui/dist/**
 .venv/
 venv/
+.empryo
